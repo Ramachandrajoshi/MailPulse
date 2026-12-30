@@ -98,7 +98,7 @@ If a profile stops sending heartbeats for >90 seconds, MailPulse shows a `sleepi
 - **Optional AI Summarization**:
   - **Local Heuristic (default)**: Instant, deterministic, 100% offline.
   - **Ollama (local LLM)**: Nothing leaves your PC (`http://127.0.0.1:11434`, e.g., `llama3.2`).
-  - **Google Gemini API**: Bring your own API key (`gemini-2.0-flash`).
+  - **Google Gemini API**: Bring your own API key (`gemini-2.5-flash`).
   - **OpenAI / Compatible API**: Bring your own key (`gpt-4o-mini` or compatible endpoint).
   Configure under the popup's **AI & Priority** tab (applies globally across all connected profiles; API keys are masked when read back).
 

@@ -17,8 +17,11 @@ if exist "%DAEMON_JSON%" (
     "$j = Get-Content -Raw '%DAEMON_JSON%' | ConvertFrom-Json;" ^
     "foreach ($k in 'widgetPid','bridgePid','daemonPid') {" ^
     "  $pidVal = $j.$k;" ^
-    "  if ($pidVal -and (Get-Process -Id $pidVal -ErrorAction SilentlyContinue)) {" ^
-    "    Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue;" ^
+    "  if ($pidVal) {" ^
+    "    $proc = Get-Process -Id $pidVal -ErrorAction SilentlyContinue;" ^
+    "    if ($proc -and $proc.ProcessName -match '^(node|python|pythonw)$') {" ^
+    "      Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue;" ^
+    "    }" ^
     "  }" ^
     "}" >nul 2>&1
   del /f /q "%DAEMON_JSON%" >nul 2>&1

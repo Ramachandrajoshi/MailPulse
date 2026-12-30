@@ -166,22 +166,26 @@ def spawn_bridge(node_exe: str, log_path: Path, port_override: int | None = None
     return proc, log_fh
 
 
-def spawn_widget(pythonw_exe: str, log_path: Path) -> subprocess.Popen | None:
+def spawn_widget(pythonw_exe: str, bridge_log_path: Path, widget_log_path: Path) -> tuple[subprocess.Popen | None, object | None]:
     if not WIDGET_SCRIPT.exists():
-        log_line(log_path, f"Widget script missing: {WIDGET_SCRIPT}")
-        return None
+        log_line(bridge_log_path, f"Widget script missing: {WIDGET_SCRIPT}")
+        return None, None
     try:
-        return subprocess.Popen(
+        widget_log_path.parent.mkdir(parents=True, exist_ok=True)
+        rotate_log_if_needed(widget_log_path)
+        wlog_fh = widget_log_path.open("a", encoding="utf-8")
+        proc = subprocess.Popen(
             [pythonw_exe, str(WIDGET_SCRIPT)],
             cwd=str(ROOT_DIR),
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=wlog_fh,
+            stderr=subprocess.STDOUT,
             creationflags=CREATE_NO_WINDOW,
         )
+        return proc, wlog_fh
     except Exception as exc:
-        log_line(log_path, f"Failed to launch widget: {exc}")
-        return None
+        log_line(bridge_log_path, f"Failed to launch widget: {exc}")
+        return None, None
 
 
 def run_daemon(
@@ -195,14 +199,17 @@ def run_daemon(
 
     data_dir.mkdir(parents=True, exist_ok=True)
     log_path = data_dir / "bridge.log"
+    widget_log_path = data_dir / "widget.log"
     daemon_json = data_dir / "daemon.json"
     stop_signal = data_dir / "stop.signal"
+    restart_bridge_signal = data_dir / "restart-bridge.signal"
 
-    if stop_signal.exists():
-        try:
-            stop_signal.unlink()
-        except OSError:
-            pass
+    for sig_file in (stop_signal, restart_bridge_signal):
+        if sig_file.exists():
+            try:
+                sig_file.unlink()
+            except OSError:
+                pass
 
     try:
         node_exe = resolve_node()
@@ -219,9 +226,10 @@ def run_daemon(
     healthy = wait_for_health(port, timeout_sec=8.0)
     log_line(log_path, f"Bridge health check on port {port}: {'OK' if healthy else 'timeout'}")
 
-    widget_proc = None
+    widget_proc: subprocess.Popen | None = None
+    widget_log_fh: object | None = None
     if not no_widget:
-        widget_proc = spawn_widget(pythonw_exe, log_path)
+        widget_proc, widget_log_fh = spawn_widget(pythonw_exe, log_path, widget_log_path)
         if widget_proc:
             log_line(log_path, f"Launched desktop widget (pid={widget_proc.pid})")
 
@@ -239,12 +247,30 @@ def run_daemon(
 
     update_state_file()
     restart_times: list[float] = []
+    widget_restart_times: list[float] = []
 
     try:
         while True:
             if stop_signal.exists():
                 log_line(log_path, "Stop signal detected; shutting down cleanly.")
                 break
+
+            if restart_bridge_signal.exists():
+                try:
+                    restart_bridge_signal.unlink()
+                except OSError:
+                    pass
+                log_line(log_path, "Restart-bridge signal detected; restarting bridge...")
+                terminate_process(bridge_proc, wait_sec=3.0)
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
+                bridge_proc, log_fh = spawn_bridge(node_exe, log_path, port_override=port_override)
+                port = read_bridge_port(data_dir, override_port=port_override)
+                healthy = wait_for_health(port, timeout_sec=8.0)
+                log_line(log_path, f"Bridge restarted (port={port}, healthy={healthy})")
+                update_state_file()
 
             if bridge_proc.poll() is not None:
                 code = bridge_proc.returncode
@@ -267,15 +293,53 @@ def run_daemon(
                 wait_for_health(port, timeout_sec=8.0)
                 update_state_file()
 
+            if not no_widget and widget_proc is not None and widget_proc.poll() is not None:
+                wcode = widget_proc.returncode
+                if widget_log_fh is not None:
+                    try:
+                        widget_log_fh.close()
+                    except Exception:
+                        pass
+                    widget_log_fh = None
+                if stop_signal.exists():
+                    break
+                if wcode == 0:
+                    log_line(log_path, "Desktop widget exited cleanly (code=0); not restarting.")
+                    widget_proc = None
+                    update_state_file()
+                else:
+                    now = time.time()
+                    widget_restart_times = [t for t in widget_restart_times if now - t < 60.0]
+                    if len(widget_restart_times) >= 5:
+                        log_line(log_path, f"Desktop widget crashed (code={wcode}); too many restarts in 60s, stopping widget supervision.")
+                        widget_proc = None
+                        update_state_file()
+                    else:
+                        widget_restart_times.append(now)
+                        backoff = min(10.0, 1.5 * len(widget_restart_times))
+                        log_line(log_path, f"Desktop widget exited unexpectedly (code={wcode}); restarting in {backoff:.1f}s...")
+                        time.sleep(backoff)
+                        if stop_signal.exists():
+                            break
+                        widget_proc, widget_log_fh = spawn_widget(pythonw_exe, log_path, widget_log_path)
+                        if widget_proc:
+                            log_line(log_path, f"Restarted desktop widget (pid={widget_proc.pid})")
+                        update_state_file()
+
             time.sleep(1.0)
     finally:
         terminate_process(widget_proc, wait_sec=2.0)
         terminate_process(bridge_proc, wait_sec=3.0)
+        if widget_log_fh is not None:
+            try:
+                widget_log_fh.close()
+            except Exception:
+                pass
         try:
             log_fh.close()
         except Exception:
             pass
-        for f in (stop_signal, daemon_json):
+        for f in (stop_signal, restart_bridge_signal, daemon_json):
             try:
                 if f.exists():
                     f.unlink()

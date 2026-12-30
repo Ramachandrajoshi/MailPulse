@@ -12,9 +12,9 @@ const {
   addIgnoredSender,
 } = require('./config');
 const { MailPulseStore } = require('./store');
-const { analyzeEmailLocal, summarizeWithLlm } = require('./summarizer');
+const { analyzeEmailLocal, summarizeWithLlm, draftReplyWithLlm } = require('./summarizer');
 const { shouldNotifyTeams, sendTeamsNotification, sendTeamsGoalRecap } = require('./teams-notifier');
-const { computeGoalScorecard, evaluateGoalReminder } = require('./goals');
+const { evaluateGoalReminder } = require('./goals');
 
 const BRIDGE_VERSION = '1.0.0';
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
@@ -37,7 +37,7 @@ function setCorsHeaders(res, origin) {
     res.setHeader('Vary', 'Origin');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-MailPulse-Token');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-MailPulse-Token, X-MailPulse-Client');
   res.setHeader('Access-Control-Max-Age', '600');
 }
 
@@ -80,10 +80,23 @@ function readJsonBody(req) {
   });
 }
 
+function safeDecodeParam(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw Object.assign(new Error('Malformed URI parameter'), { statusCode: 400 });
+  }
+}
+
 function createBridgeServer(options = {}) {
   const dataDir = options.dataDir || DEFAULT_DATA_DIR;
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const startedAt = Date.now();
+  const maxLlmConcurrency = Math.max(1, Number(options.maxLlmConcurrency) || 2);
+  const teamsMaxRetries = Math.max(1, Number(options.teamsMaxRetries) || 5);
+  const teamsRetryBaseMs = Math.max(10, Number(options.teamsRetryBaseMs) || 30000);
+  const DESKTOP_WIDGET_TTL_MS = 45 * 1000;
+  const EDGE_POLLER_TTL_MS = 75 * 1000;
 
   const loaded = loadConfig(dataDir);
   let config = loaded.config;
@@ -98,16 +111,76 @@ function createBridgeServer(options = {}) {
 
   const store = new MailPulseStore(dataDir, { saveDebounceMs: options.saveDebounceMs ?? 1000 });
   const sseClients = new Set();
+  const desktopSseClients = new Set();
+  let lastDesktopHeartbeatAt = 0;
+  const edgePollerHeartbeats = new Map(); // profileId -> lastPollAt
   const inFlightLlm = new Set();
+  const llmQueue = [];
+  let activeLlmWorkers = 0;
+  let isClosed = false;
   const inFlightTeams = new Set();
+  const teamsRetryState = new Map(); // `${emailId}:${threadFp}` -> { attempts, nextRetryAt, exhausted, lastError }
   let goalTeamsInFlight = false;
+  let goalTeamsRetry = { attempts: 0, nextRetryAt: 0, exhausted: false, lastError: null };
   const lastLlmStatus = { ok: null, provider: config.summarizer.provider, lastError: null, lastRunAt: null };
   const lastTeamsStatus = { ok: null, lastSentAt: null, lastError: null };
+
+  function isClientDesktopWidget(req, url) {
+    return req.headers['x-mailpulse-client'] === 'desktop-widget' ||
+      url.searchParams.get('client') === 'desktop-widget';
+  }
+
+  function isDesktopWidgetActive(now = Date.now()) {
+    return desktopSseClients.size > 0 ||
+      (lastDesktopHeartbeatAt > 0 && (now - lastDesktopHeartbeatAt) <= DESKTOP_WIDGET_TTL_MS);
+  }
+
+  function getElectedEdgeProfileId(now = Date.now()) {
+    for (const [pid, ts] of edgePollerHeartbeats.entries()) {
+      if (now - ts > EDGE_POLLER_TTL_MS) {
+        edgePollerHeartbeats.delete(pid);
+      }
+    }
+    if (edgePollerHeartbeats.size > 0) {
+      return Array.from(edgePollerHeartbeats.keys()).sort()[0];
+    }
+    const online = store.getProfilesWithHealth(now)
+      .filter((p) => p.status === 'online')
+      .map((p) => p.profileId)
+      .sort();
+    return online.length > 0 ? online[0] : null;
+  }
+
+  function recordTeamsFailure(retryKey, errorMsg, now = Date.now()) {
+    const prev = teamsRetryState.get(retryKey);
+    const attempts = (prev?.attempts || 0) + 1;
+    const exhausted = attempts >= teamsMaxRetries;
+    const backoffMs = Math.min(15 * 60000, teamsRetryBaseMs * Math.pow(2, attempts - 1));
+    teamsRetryState.set(retryKey, {
+      attempts,
+      nextRetryAt: now + backoffMs,
+      exhausted,
+      lastError: errorMsg,
+    });
+  }
+
+  function recordGoalTeamsFailure(errorMsg, now = Date.now()) {
+    const attempts = (goalTeamsRetry.attempts || 0) + 1;
+    const exhausted = attempts >= teamsMaxRetries;
+    const backoffMs = Math.min(15 * 60000, teamsRetryBaseMs * Math.pow(2, attempts - 1));
+    goalTeamsRetry = {
+      attempts,
+      nextRetryAt: now + backoffMs,
+      exhausted,
+      lastError: errorMsg,
+    };
+  }
 
   function dispatchTeamsGoalReminder(now = Date.now()) {
     if (!config.teams?.enabled || !config.teams?.webhookUrl) return;
     if (config.goals?.enabled === false || config.goals?.sendToTeams === false) return;
     if (goalTeamsInFlight) return;
+    if (goalTeamsRetry.exhausted || now < goalTeamsRetry.nextRetryAt) return;
 
     const snapshot = store.getSnapshot(config, now);
     const due = evaluateGoalReminder(store.state.goalMeta, snapshot.goalScorecard, config, now, 'teams');
@@ -117,19 +190,24 @@ function createBridgeServer(options = {}) {
     sendTeamsGoalRecap(snapshot.goalScorecard, snapshot.goals, snapshot.emails, config, fetchImpl, { kind: due.kind })
       .then((res) => {
         if (res.ok) {
+          goalTeamsRetry = { attempts: 0, nextRetryAt: 0, exhausted: false, lastError: null };
           lastTeamsStatus.ok = true;
           lastTeamsStatus.lastSentAt = Date.now();
           lastTeamsStatus.lastError = null;
           store.markGoalReminded(due.kind, 'teams', Date.now());
           console.log(`[MailPulse] Sent Teams ${due.kind} goal recap (${snapshot.goalScorecard.goalsDone}/${snapshot.goalScorecard.goalsTotal})`);
         } else {
+          const errMsg = res.error || `HTTP ${res.status}`;
           lastTeamsStatus.ok = false;
-          lastTeamsStatus.lastError = res.error || `HTTP ${res.status}`;
+          lastTeamsStatus.lastError = errMsg;
+          recordGoalTeamsFailure(errMsg);
         }
       })
       .catch((err) => {
+        const errMsg = err?.message || String(err);
         lastTeamsStatus.ok = false;
-        lastTeamsStatus.lastError = err?.message || String(err);
+        lastTeamsStatus.lastError = errMsg;
+        recordGoalTeamsFailure(errMsg);
       })
       .finally(() => {
         goalTeamsInFlight = false;
@@ -142,12 +220,16 @@ function createBridgeServer(options = {}) {
       const decision = shouldNotifyTeams(email, config, now);
       if (!decision.send) continue;
       if (inFlightTeams.has(email.id)) continue;
+      const retryKey = `${email.id}:${email.threadFingerprint || ''}`;
+      const retry = teamsRetryState.get(retryKey);
+      if (retry && (retry.exhausted || now < retry.nextRetryAt)) continue;
       inFlightTeams.add(email.id);
 
       const snapshotEmail = { ...email };
       sendTeamsNotification(snapshotEmail, config, fetchImpl, { isReminder: decision.isReminder })
         .then((res) => {
           if (res.ok) {
+            teamsRetryState.delete(retryKey);
             lastTeamsStatus.ok = true;
             lastTeamsStatus.lastSentAt = Date.now();
             lastTeamsStatus.lastError = null;
@@ -156,14 +238,18 @@ function createBridgeServer(options = {}) {
               `[MailPulse] Sent Teams ${decision.isReminder ? 'reminder' : 'alert'} for "${snapshotEmail.profileName || 'Outlook'}" · ${snapshotEmail.sender}`
             );
           } else {
+            const errMsg = res.error || `HTTP ${res.status}`;
             lastTeamsStatus.ok = false;
-            lastTeamsStatus.lastError = res.error || `HTTP ${res.status}`;
-            console.error(`[MailPulse] Teams webhook error: ${lastTeamsStatus.lastError}`);
+            lastTeamsStatus.lastError = errMsg;
+            recordTeamsFailure(retryKey, errMsg);
+            console.error(`[MailPulse] Teams webhook error: ${errMsg}`);
           }
         })
         .catch((err) => {
+          const errMsg = err?.message || String(err);
           lastTeamsStatus.ok = false;
-          lastTeamsStatus.lastError = err?.message || String(err);
+          lastTeamsStatus.lastError = errMsg;
+          recordTeamsFailure(retryKey, errMsg);
         })
         .finally(() => {
           inFlightTeams.delete(snapshotEmail.id);
@@ -179,11 +265,52 @@ function createBridgeServer(options = {}) {
         res.write(msg);
       } catch {
         sseClients.delete(res);
+        desktopSseClients.delete(res);
       }
     }
   }
 
+  function pumpLlmQueue() {
+    while (!isClosed && activeLlmWorkers < maxLlmConcurrency && llmQueue.length > 0) {
+      const job = llmQueue.shift();
+      activeLlmWorkers += 1;
+      const { email, localResult, dedupeKey } = job;
+
+      summarizeWithLlm(email, localResult, config, fetchImpl)
+        .then((result) => {
+          lastLlmStatus.provider = config.summarizer.provider;
+          lastLlmStatus.lastRunAt = Date.now();
+          if (result.llmError) {
+            lastLlmStatus.ok = false;
+            lastLlmStatus.lastError = result.llmError;
+            return;
+          }
+          if (result.source && result.source !== 'local') {
+            lastLlmStatus.ok = true;
+            lastLlmStatus.lastError = null;
+            if (store.updateLlmSummary(email.id, result)) {
+              broadcastSse('update', { version: store.state.version, emailId: email.id });
+            }
+          }
+        })
+        .catch((err) => {
+          lastLlmStatus.ok = false;
+          lastLlmStatus.lastError = err?.message || String(err);
+        })
+        .finally(() => {
+          store.clearPendingLlmTriage(email.id);
+          inFlightLlm.delete(dedupeKey);
+          activeLlmWorkers -= 1;
+          if (!isClosed) {
+            dispatchTeamsNotifications();
+            pumpLlmQueue();
+          }
+        });
+    }
+  }
+
   function scheduleLlmEnrichment(email, localResult) {
+    if (isClosed) return;
     if (!config.summarizer || config.summarizer.provider === 'local') {
       if (email?.id) store.clearPendingLlmTriage(email.id);
       return;
@@ -195,36 +322,18 @@ function createBridgeServer(options = {}) {
     }
     if (!email || !email.id) return;
 
-    const dedupeKey = `${email.id}:${email.contentFingerprint}:${email.triageVersion || 0}`;
+    const dedupeKey = `${email.id}:${email.contentFingerprint}:${email.triageVersion || 0}:${config.summarizer.provider}:${config.summarizer.model || ''}`;
     if (inFlightLlm.has(dedupeKey)) return;
-    inFlightLlm.add(dedupeKey);
 
-    summarizeWithLlm(email, localResult, config, fetchImpl)
-      .then((result) => {
-        lastLlmStatus.provider = config.summarizer.provider;
-        lastLlmStatus.lastRunAt = Date.now();
-        if (result.llmError) {
-          lastLlmStatus.ok = false;
-          lastLlmStatus.lastError = result.llmError;
-          return;
-        }
-        if (result.source && result.source !== 'local') {
-          lastLlmStatus.ok = true;
-          lastLlmStatus.lastError = null;
-          if (store.updateLlmSummary(email.id, result)) {
-            broadcastSse('update', { version: store.state.version, emailId: email.id });
-          }
-        }
-      })
-      .catch((err) => {
-        lastLlmStatus.ok = false;
-        lastLlmStatus.lastError = err?.message || String(err);
-      })
-      .finally(() => {
-        store.clearPendingLlmTriage(email.id);
-        inFlightLlm.delete(dedupeKey);
-        dispatchTeamsNotifications();
-      });
+    const existingIdx = llmQueue.findIndex((item) => item.email.id === email.id);
+    if (existingIdx !== -1) {
+      inFlightLlm.delete(llmQueue[existingIdx].dedupeKey);
+      llmQueue[existingIdx] = { email, localResult, dedupeKey };
+    } else {
+      llmQueue.push({ email, localResult, dedupeKey });
+    }
+    inFlightLlm.add(dedupeKey);
+    pumpLlmQueue();
   }
 
   // Auto-migrate & clean existing emails on startup using the latest triage rules
@@ -275,6 +384,7 @@ function createBridgeServer(options = {}) {
     try {
       // Server-Sent Events stream
       if (req.method === 'GET' && pathname === '/api/events') {
+        const isWidgetSse = isClientDesktopWidget(req, url);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -282,8 +392,18 @@ function createBridgeServer(options = {}) {
         });
         res.write(`event: hello\ndata: ${JSON.stringify({ version: store.state.version })}\n\n`);
         sseClients.add(res);
+        if (isWidgetSse) {
+          desktopSseClients.add(res);
+          lastDesktopHeartbeatAt = Date.now();
+        }
         req.on('close', () => {
           sseClients.delete(res);
+          if (isWidgetSse) {
+            desktopSseClients.delete(res);
+            if (desktopSseClients.size === 0 && lastDesktopHeartbeatAt > 0) {
+              lastDesktopHeartbeatAt = Math.min(lastDesktopHeartbeatAt, Date.now() - DESKTOP_WIDGET_TTL_MS + 5000);
+            }
+          }
         });
         return;
       }
@@ -323,10 +443,18 @@ function createBridgeServer(options = {}) {
 
       // Unified state endpoint with cheap version check
       if (req.method === 'GET' && pathname === '/api/state') {
+        const now = Date.now();
         const sinceVersion = Number(url.searchParams.get('sinceVersion'));
         const profileId = url.searchParams.get('profileId') || '';
-        const focusRequest = profileId ? store.consumeFocusRequest(profileId) : null;
-        const snapshot = store.getSnapshot(config);
+        if (isClientDesktopWidget(req, url)) {
+          lastDesktopHeartbeatAt = now;
+        } else if (profileId) {
+          edgePollerHeartbeats.set(profileId, now);
+        }
+        const desktopWidgetActive = isDesktopWidgetActive(now);
+        const notificationOwnerProfileId = getElectedEdgeProfileId(now);
+        const focusRequest = profileId ? store.consumeFocusRequest(profileId, now) : null;
+        const snapshot = store.getSnapshot(config, now);
 
         if (
           Number.isFinite(sinceVersion) &&
@@ -340,6 +468,8 @@ function createBridgeServer(options = {}) {
             ok: true,
             unchanged: true,
             version: snapshot.version,
+            desktopWidgetActive,
+            notificationOwnerProfileId,
           });
           return;
         }
@@ -348,6 +478,8 @@ function createBridgeServer(options = {}) {
           ok: true,
           unchanged: false,
           ...snapshot,
+          desktopWidgetActive,
+          notificationOwnerProfileId,
           focusRequest,
           settingsSummary: {
             provider: config.summarizer.provider,
@@ -367,10 +499,51 @@ function createBridgeServer(options = {}) {
         return;
       }
 
+      // Draft a reply using configured LLM provider
+      const draftMatch = pathname.match(/^\/api\/emails\/([^/]+)\/draft-reply$/);
+      if (req.method === 'POST' && draftMatch) {
+        const emailId = safeDecodeParam(draftMatch[1]);
+        const email = store.state.emails[emailId];
+        if (!email) {
+          sendJson(res, 404, { ok: false, error: 'Email not found' });
+          return;
+        }
+        if (!config.summarizer || config.summarizer.provider === 'local') {
+          sendJson(res, 400, {
+            ok: false,
+            provider: 'local',
+            error: 'Configure an AI provider (Ollama, Gemini, or OpenAI) in MailPulse settings to draft replies.',
+          });
+          return;
+        }
+        const draftRes = await draftReplyWithLlm(email, config, fetchImpl, { timeoutMs: 15000 });
+        if (!draftRes.ok) {
+          sendJson(res, 502, { ok: false, provider: draftRes.provider, error: draftRes.error || 'Draft generation failed' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, provider: draftRes.provider, draft: draftRes.draft });
+        return;
+      }
+
+      // Unified shutdown endpoint (used by desktop widget Quit MailPulse)
+      if (req.method === 'POST' && pathname === '/api/shutdown') {
+        sendJson(res, 200, { ok: true, shuttingDown: true });
+        setImmediate(() => {
+          close().then(() => {
+            if (typeof options.onShutdown === 'function') {
+              options.onShutdown();
+            } else if (require.main === module) {
+              process.exit(0);
+            }
+          });
+        });
+        return;
+      }
+
       // Email action endpoint
       const actionMatch = pathname.match(/^\/api\/emails\/([^/]+)\/action$/);
       if (req.method === 'POST' && actionMatch) {
-        const emailId = decodeURIComponent(actionMatch[1]);
+        const emailId = safeDecodeParam(actionMatch[1]);
         const body = await readJsonBody(req);
         if (body.action === 'mute_sender') {
           const targetEmail = store.state.emails[emailId];
@@ -401,6 +574,10 @@ function createBridgeServer(options = {}) {
 
       // Acknowledge reminder delivery
       if (req.method === 'POST' && pathname === '/api/reminders/ack') {
+        if (req.headers['x-mailpulse-client'] === 'edge' && isDesktopWidgetActive()) {
+          sendJson(res, 200, { ok: true, updated: 0, skippedForDesktopWidget: true });
+          return;
+        }
         const body = await readJsonBody(req);
         const updated = store.markReminded(body.emailIds || []);
         sendJson(res, 200, { ok: true, updated });
@@ -438,13 +615,28 @@ function createBridgeServer(options = {}) {
         const prevAliases = JSON.stringify(config.userAliases || []);
         const prevEmails = JSON.stringify(config.userEmails || []);
         const prevTreatCc = config.treatCcAsFyi !== false;
+        const prevFilterNoise = config.filterNoise !== false;
+        const prevProvider = config.summarizer?.provider || 'local';
+        const prevModel = config.summarizer?.model || '';
+        const prevApiKey = config.summarizer?.apiKey || '';
+        const prevMinScore = config.summarizer?.minScoreForLlm ?? 30;
+        const prevWebhookUrl = config.teams?.webhookUrl || '';
         config = updateSettings(config, body);
         saveConfig(config, dataDir);
+        if ((config.teams?.webhookUrl || '') !== prevWebhookUrl) {
+          teamsRetryState.clear();
+          goalTeamsRetry = { attempts: 0, nextRetryAt: 0, exhausted: false, lastError: null };
+        }
         const triageSettingsChanged =
           config.userRoleContext !== prevRole ||
           JSON.stringify(config.userAliases || []) !== prevAliases ||
           JSON.stringify(config.userEmails || []) !== prevEmails ||
-          (config.treatCcAsFyi !== false) !== prevTreatCc;
+          (config.treatCcAsFyi !== false) !== prevTreatCc ||
+          (config.filterNoise !== false) !== prevFilterNoise ||
+          (config.summarizer?.provider || 'local') !== prevProvider ||
+          (config.summarizer?.model || '') !== prevModel ||
+          (config.summarizer?.apiKey || '') !== prevApiKey ||
+          (config.summarizer?.minScoreForLlm ?? 30) !== prevMinScore;
         store.rescoreAllActive(config, Date.now(), {
           onNeedsLlm: triageSettingsChanged ? scheduleLlmEnrichment : null,
           forceLlmRetriage: triageSettingsChanged,
@@ -513,7 +705,7 @@ function createBridgeServer(options = {}) {
 
       const goalActionMatch = pathname.match(/^\/api\/goals\/([^/]+)\/action$/);
       if (req.method === 'POST' && goalActionMatch) {
-        const goalId = decodeURIComponent(goalActionMatch[1]);
+        const goalId = safeDecodeParam(goalActionMatch[1]);
         const body = await readJsonBody(req);
         const result = store.applyGoalAction(goalId, body.action);
         if (!result.ok) {
@@ -537,6 +729,10 @@ function createBridgeServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/goals/ack') {
+        if (req.headers['x-mailpulse-client'] === 'edge' && isDesktopWidgetActive()) {
+          sendJson(res, 200, { ok: true, skippedForDesktopWidget: true });
+          return;
+        }
         const body = await readJsonBody(req);
         store.markGoalReminded(body.kind === 'eod' ? 'eod' : 'checkin', 'ui');
         sendJson(res, 200, { ok: true });
@@ -545,8 +741,7 @@ function createBridgeServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/goals/send-recap') {
         const snapshot = store.getSnapshot(config);
-        const { todayGoals, scorecard } = computeGoalScorecard(store.state, snapshot.emails);
-        const resTeams = await sendTeamsGoalRecap(todayGoals.length >= 0 ? scorecard : snapshot.goalScorecard, todayGoals, snapshot.emails, config, fetchImpl, {
+        const resTeams = await sendTeamsGoalRecap(snapshot.goalScorecard, snapshot.goals, snapshot.emails, config, fetchImpl, {
           kind: 'eod',
           timeoutMs: 10000,
         });
@@ -558,7 +753,7 @@ function createBridgeServer(options = {}) {
           lastTeamsStatus.ok = false;
           lastTeamsStatus.lastError = resTeams.error || `HTTP ${resTeams.status}`;
         }
-        sendJson(res, 200, { ok: resTeams.ok, status: resTeams.status, error: resTeams.error || null, scorecard });
+        sendJson(res, 200, { ok: resTeams.ok, status: resTeams.status, error: resTeams.error || null, scorecard: snapshot.goalScorecard });
         return;
       }
 
@@ -572,12 +767,12 @@ function createBridgeServer(options = {}) {
           profileName: 'MailPulse Test',
           sender: 'Sarah Chen',
           senderEmail: 'sarah@example.com',
-          subject: 'Test alert: Solution architecture review needed',
+          subject: 'Test alert: Project review needed',
           summary: 'Your Microsoft Teams Workflow Webhook is connected! MailPulse will send important work email alerts here.',
           actionTag: 'Test OK',
           timeText: '2:45 PM',
           receivedDisplay: 'Today, 2:45 PM',
-          urgencyReason: 'High importance · Architecture review requested before EOD',
+          urgencyReason: 'High importance · Project review requested before EOD',
           priority: 'high',
           needsReply: true,
           summarySource: previewConfig.summarizer?.provider || 'local',
@@ -641,6 +836,8 @@ function createBridgeServer(options = {}) {
   }
 
   function close() {
+    isClosed = true;
+    llmQueue.length = 0;
     clearInterval(keepaliveTimer);
     clearInterval(teamsTimer);
     for (const res of sseClients) {
@@ -651,6 +848,7 @@ function createBridgeServer(options = {}) {
       }
     }
     sseClients.clear();
+    desktopSseClients.clear();
     store.flush();
     return new Promise((resolve) => {
       server.close(() => resolve());
@@ -661,6 +859,8 @@ function createBridgeServer(options = {}) {
     server,
     store,
     getConfig: () => config,
+    isDesktopWidgetActive,
+    getTeamsRetryState: () => Object.fromEntries(teamsRetryState.entries()),
     start,
     close,
   };

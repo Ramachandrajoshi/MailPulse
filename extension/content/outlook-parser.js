@@ -151,38 +151,65 @@
     return { folderName: 'Inbox', isInboxLike: true };
   }
 
+  const COMMON_TLDS = new Set([
+    'com', 'net', 'org', 'edu', 'gov', 'mil', 'io', 'co', 'in', 'uk', 'us', 'de',
+    'fr', 'eu', 'au', 'ca', 'jp', 'sg', 'ae', 'sa', 'ai', 'cloud', 'microsoft',
+    'info', 'biz', 'me', 'dev', 'app', 'tech', 'online', 'site', 'store',
+  ]);
+
+  const TLD_BOUNDARY_RE = new RegExp(
+    `(\\.(?:${Array.from(COMMON_TLDS).join('|')}))([A-Z][a-zA-Z]*)`,
+    'g'
+  );
+
   const GLUED_TLD_RE = /^(com|net|org|edu|gov|mil|io|co|in|uk|us|de|fr|eu|au|ca|jp|sg|ae|sa|ai|info|biz|me|dev|app|tech|cloud|microsoft)(view|account|manage|signout|signin|sign|profile|settings|open|close|menu|details|button|outlook|office|mail|more|switch|help|support|available|busy|away|offline|status|notifications?|preferences?|edit|add|home|click|here)\w*$/i;
 
   function sanitizeEmail(raw) {
     if (typeof raw !== 'string') return '';
     let s = stripPuaGlyphs(raw).trim();
     if (!s) return '';
-    s = s.replace(
-      /(\.(?:com|net|org|edu|gov|mil|io|co|in|uk|us|de|fr|eu|au|ca|jp|sg|ae|sa|ai|info|biz|me|dev|app|tech|cloud))([A-Z][a-zA-Z]*)/g,
-      '$1 $2'
-    );
+
+    // Split camelCase boundary right after a TLD (e.g. "alex@company.comView" -> "alex@company.com View")
+    s = s.replace(TLD_BOUNDARY_RE, '$1 $2');
+
+    // Pull the first email-like token
     const match = s.match(EMAIL_RE);
     if (!match) return '';
-    let email = match[0].toLowerCase().trim().replace(/^[<("'[.,;:]+|[>)"'.,;:]+$/g, '');
+
+    let email = match[0].toLowerCase().trim();
+    email = email.replace(/^[<("'[.,;:]+|[>)"'.,;:]+$/g, '');
+
     const atIdx = email.indexOf('@');
     if (atIdx <= 0 || atIdx !== email.lastIndexOf('@')) return '';
+
     let local = email.slice(0, atIdx);
-    const domain = email.slice(atIdx + 1);
+    let domain = email.slice(atIdx + 1);
     if (!local || !domain || local.length > 64 || email.length > 120) return '';
     if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return '';
+    if (!/^[a-z0-9._%+-]+$/.test(local)) return '';
     if (domain.includes('..') || domain.startsWith('.') || domain.endsWith('.')) return '';
+
     const labels = domain.split('.');
     if (labels.length < 2) return '';
+
     let tld = labels[labels.length - 1];
     const glued = tld.match(GLUED_TLD_RE);
     if (glued) {
       tld = glued[1].toLowerCase();
       labels[labels.length - 1] = tld;
+      domain = labels.join('.');
     }
+
     for (const label of labels) {
-      if (!label || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) return '';
+      if (!label || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
+        return '';
+      }
     }
-    if (!/^[a-z]{2,12}$/.test(tld)) return '';
+    if (!COMMON_TLDS.has(tld) && !/^[a-z]{2,12}$/.test(tld)) {
+      return '';
+    }
+
+    // Repair legacy duplicated-surname prefix corruption (e.g. "smithalex.smith@domain" -> "alex.smith@domain")
     const localParts = local.split('.');
     if (localParts.length === 2) {
       const [first, last] = localParts;
@@ -193,7 +220,8 @@
         }
       }
     }
-    return `${local}@${labels.join('.')}`;
+
+    return `${local}@${domain}`;
   }
 
   function collectTextWithSpaces(rootEl) {
@@ -404,25 +432,44 @@
     }
   }
 
-  function hasBoldHeaderSpan(row) {
-    if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
-      return false;
-    }
+  function hasBoldHeaderSpan(row, boldClassCache = null) {
     const spans = queryAll(row, 'span');
-    let checked = 0;
+    const canGetComputed = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function';
+    let uncachedChecked = 0;
+
     for (const sp of spans) {
-      if (checked >= 8) break;
       if (shouldSkipElement(sp)) continue;
+      // Narrow to leaf text spans (skip wrapper spans with child elements)
+      if (sp.children && sp.children.length > 0) continue;
+      if (Array.isArray(sp.childNodes) && sp.childNodes.some((c) => c && c.nodeType === 1)) continue;
       if (getClosest(sp, 'button, [role="button"], [role="checkbox"], [aria-hidden="true"]')) continue;
       const txt = cleanText(sp.textContent || '');
-      if (txt.length < 2) continue;
-      checked += 1;
+      if (txt.length < 2 || TIME_TOKEN_RE.test(txt) || ARIA_SKIP_WORDS.test(txt)) continue;
+
+      // Fast path: check inline style before getComputedStyle
+      const inlineStyle = getAttr(sp, 'style');
+      if (inlineStyle && /font-weight\s*:\s*(?:bold|[6-9]\d{2})/i.test(inlineStyle)) {
+        return true;
+      }
+
+      if (!canGetComputed) continue;
+
+      const cls = getAttr(sp, 'class').trim();
+      if (cls && boldClassCache && boldClassCache.has(cls)) {
+        if (boldClassCache.get(cls)) return true;
+        continue;
+      }
+
+      if (uncachedChecked >= 4) break;
+      uncachedChecked += 1;
       try {
         const fw = window.getComputedStyle(sp).fontWeight;
         const num = fw === 'bold' ? 700 : Number(fw);
-        if (Number.isFinite(num) && num >= 600) {
-          return true;
+        const isBold = Number.isFinite(num) && num >= 600;
+        if (cls && boldClassCache) {
+          boldClassCache.set(cls, isBold);
         }
+        if (isBold) return true;
       } catch {
         // Ignore style lookup errors
       }
@@ -430,7 +477,7 @@
     return false;
   }
 
-  function parseFlagsFromRow(row, ariaLabel) {
+  function parseFlagsFromRow(row, ariaLabel, boldClassCache = null) {
     const lowerAria = ariaLabel.toLowerCase();
     // Strip "mark as unread" / "mark unread" action phrases so read messages don't false-positive as unread
     const sanitizedAria = lowerAria.replace(/\bmark\s+(?:as\s+)?unread\b/g, '');
@@ -455,7 +502,7 @@
       unread = true;
     } else if (hasExplicitRead) {
       unread = false;
-    } else if (hasBoldHeaderSpan(row)) {
+    } else if (hasBoldHeaderSpan(row, boldClassCache)) {
       unread = true;
     }
 
@@ -621,16 +668,8 @@
     return { categories, filteredTokens };
   }
 
-  function isAttachmentPillRow(sender, subject, preview) {
-    const s = cleanText(sender);
-    const subj = cleanText(subject);
-    if (ATTACHMENT_EXT_RE.test(s) && FILE_SIZE_RE.test(subj)) {
-      return true;
-    }
-    if (ATTACHMENT_EXT_RE.test(s) && !preview && FILE_SIZE_RE.test(subj)) {
-      return true;
-    }
-    return false;
+  function isAttachmentPillRow(sender, subject) {
+    return ATTACHMENT_EXT_RE.test(cleanText(sender)) && FILE_SIZE_RE.test(cleanText(subject));
   }
 
   function extractTimeTitleFromRow(row, timeText) {
@@ -659,10 +698,10 @@
     return fallbackTitle;
   }
 
-  function parseRow(row) {
+  function parseRow(row, boldClassCache = null) {
     const ariaLabel = collectCombinedAriaLabel(row);
-    const flags = parseFlagsFromRow(row, ariaLabel);
-    const senderEmail = parseSenderEmailFromRow(row);
+    const flags = parseFlagsFromRow(row, ariaLabel, boldClassCache);
+    let senderEmail = sanitizeEmail(parseSenderEmailFromRow(row));
     const tokens = collectVisibleTextTokens(row);
 
     let sender = '';
@@ -684,9 +723,10 @@
     for (const tok of contentTokens) {
       if (!timeText && TIME_TOKEN_RE.test(tok)) {
         timeText = tok;
-      } else if (!senderEmail && EMAIL_RE.test(tok)) {
-        nonTimeTokens.push(tok);
       } else {
+        if (!senderEmail && EMAIL_RE.test(tok)) {
+          senderEmail = sanitizeEmail(tok);
+        }
         nonTimeTokens.push(tok);
       }
     }
@@ -706,7 +746,7 @@
 
     const preview = cleanText(previewParts.join(' ')).slice(0, 400);
     if (!sender && !subject && !preview) return null;
-    if (isAttachmentPillRow(sender, subject, preview)) return null;
+    if (isAttachmentPillRow(sender, subject)) return null;
 
     const cleanTimeText = cleanText(timeText).slice(0, 48);
     const cleanSubject = cleanText(subject).slice(0, 240);
@@ -807,8 +847,9 @@
 
     const results = [];
     const seenIds = new Set();
+    const boldClassCache = new Map();
     for (let i = 0; i < candidateRows.length && results.length < maxRows; i++) {
-      const parsed = parseRow(candidateRows[i]);
+      const parsed = parseRow(candidateRows[i], boldClassCache);
       if (!parsed) continue;
       if (seenIds.has(parsed.convId)) continue;
       seenIds.add(parsed.convId);
@@ -1219,6 +1260,10 @@
   }
 
   const MailPulseParser = {
+    COMMON_TLDS,
+    GLUED_TLD_RE,
+    stripPuaGlyphs,
+    sanitizeEmail,
     detectActiveFolder,
     detectAccountInfo,
     extractMessagesFromDocument,

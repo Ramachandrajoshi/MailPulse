@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { analyzeEmailLocal, summarizeWithLlm } = require('../bridge/summarizer');
+const { analyzeEmailLocal, summarizeWithLlm, draftReplyWithLlm } = require('../bridge/summarizer');
 
 test('scores VIP urgent direct-question email as critical and needsReply', () => {
   const email = {
@@ -114,13 +114,16 @@ test('summarizeWithLlm supports Ollama, Gemini, and OpenAI mocks', async () => {
   assert.equal(ollamaRes.actionTag, 'Schedule call');
   assert.equal(ollamaRes.priority, 'high');
 
-  // Gemini (with fenced JSON handling)
+  // Gemini (with fenced JSON handling, x-goog-api-key header, and default gemini-2.5-flash model)
   const geminiRes = await summarizeWithLlm(
     email,
     local,
-    { summarizer: { provider: 'gemini', model: 'gemini-2.0-flash', apiKey: 'AIzaTestKey1234', minScoreForLlm: 10 } },
-    async (url) => {
+    { summarizer: { provider: 'gemini', model: '', apiKey: 'AIzaTestKey1234', minScoreForLlm: 10 } },
+    async (url, opts) => {
       assert.ok(url.includes('generativelanguage.googleapis.com'));
+      assert.ok(url.includes('gemini-2.5-flash'), `expected gemini-2.5-flash default, got ${url}`);
+      assert.ok(!url.includes('key='), 'API key must not be passed in URL query string');
+      assert.equal(opts.headers['x-goog-api-key'], 'AIzaTestKey1234');
       return {
         ok: true,
         async json() {
@@ -667,4 +670,52 @@ test('scores primary To #1 active-thread reply without greeting or question mark
   assert.equal(ccActive.needsReply, false);
   assert.equal(ccActive.priority, 'normal');
   assert.equal(ccActive.actionTag, 'CC · FYI');
+});
+
+test('draftReplyWithLlm rejects local provider and builds prompt with latestText, priorThreadContext, and userRoleContext', async () => {
+  const email = {
+    sender: 'Jordan Lee',
+    senderEmail: 'jordan@client.com',
+    subject: 'Rollout approval',
+    bodyExcerpt: 'Can we schedule the cutover for Friday evening?\n-----Original Message-----\nFrom: Me\nSent: Yesterday\nPlease share the rollout window.',
+    threadContext: 'Earlier discussion about Friday cutover readiness.',
+  };
+
+  const localRes = await draftReplyWithLlm(email, { summarizer: { provider: 'local' } });
+  assert.equal(localRes.ok, false);
+  assert.equal(localRes.provider, 'local');
+  assert.ok(localRes.error.includes('Configure an AI provider'));
+
+  let capturedPrompt = '';
+  const okRes = await draftReplyWithLlm(
+    email,
+    {
+      userRoleContext: 'Engineering Lead',
+      summarizer: { provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'AIzaTest' },
+    },
+    async (url, opts) => {
+      assert.equal(opts.headers['x-goog-api-key'], 'AIzaTest');
+      assert.ok(!url.includes('key='));
+      capturedPrompt = JSON.parse(opts.body).contents[0].parts[0].text;
+      return {
+        ok: true,
+        async json() {
+          return {
+            candidates: [{
+              content: {
+                parts: [{
+                  text: JSON.stringify({ reply: 'Hi Jordan,\n\nFriday evening works for the cutover.\n\nBest regards,' }),
+                }],
+              },
+            }],
+          };
+        },
+      };
+    }
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.provider, 'gemini');
+  assert.ok(okRes.draft.includes('Friday evening works'));
+  assert.ok(capturedPrompt.includes('Engineering Lead'));
+  assert.ok(capturedPrompt.includes('Friday cutover readiness'));
 });

@@ -1,569 +1,130 @@
 """MailPulse — Always-on-top Windows Desktop Corner Widget.
 
-Zero third-party dependencies (Python 3 standard library + tkinter).
+Zero third-party dependencies (Python 3 standard library + tkinter + Win32 ctypes).
 Reads bridge/data/config.json automatically and floats above ALL Windows apps
 (VS Code, Excel, Teams, desktop, etc.), not just inside Edge tabs.
 """
 
 from __future__ import annotations
 
-import ctypes
-from ctypes import wintypes
-import datetime
-import http.client
-import json
 import os
 from pathlib import Path
 import queue
+import shutil
+import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 from typing import Any, Callable
-import urllib.parse
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG_PATH = ROOT_DIR / "bridge" / "data" / "config.json"
-
-POLL_INTERVAL_SEC = 3.0
-QUEUE_DRAIN_MS = 30
-PAGE_SIZE = 15
-TOAST_AUTO_HIDE_MS = 20000
-EDGE_MARGIN_PX = 16
-DRAWER_WIDTH = 384
-DRAWER_HEIGHT = 510
-TOAST_WIDTH = 352
-
-# Palette matching extension/content/corner-widget.js
-BG_BASE = "#0f172a"
-BG_SURFACE = "#1e293b"
-BG_CARD = "#1e293b"
-BG_BTN = "#334155"
-BG_BTN_HOVER = "#475569"
-BG_PRIMARY = "#4f46e5"
-BG_PRIMARY_HOVER = "#6366f1"
-BG_DONE = "#065f46"
-BG_DONE_HOVER = "#047857"
-BORDER_SUBTLE = "#334155"
-BORDER_ACCENT = "#6366f1"
-FG_PRIMARY = "#f8fafc"
-FG_SECONDARY = "#cbd5e1"
-FG_MUTED = "#94a3b8"
-FG_TAG = "#a5b4fc"
-COLOR_CRITICAL = "#ef4444"
-COLOR_HIGH = "#f59e0b"
-COLOR_OK = "#10b981"
-COLOR_OFFLINE = "#64748b"
-
-MUTEX_NAME = "Local\\MailPulseDesktopWidgetMutex"
-ERROR_ALREADY_EXISTS = 183
-SPI_GETWORKAREA = 48
-MONITOR_DEFAULTTONEAREST = 2
-DWMWA_WINDOW_CORNER_PREFERENCE = 33
-DWMWCP_ROUND = 2
-
-
-if os.name == "nt":
-    class MONITORINFO(ctypes.Structure):
-        _fields_ = [
-            ("cbSize", wintypes.DWORD),
-            ("rcMonitor", wintypes.RECT),
-            ("rcWork", wintypes.RECT),
-            ("dwFlags", wintypes.DWORD),
-        ]
-
-
-# ---------------------------------------------------------------------------
-# Pure helpers (unit-tested in tests/desktop-widget.test.py)
-# ---------------------------------------------------------------------------
-
-def format_wait(minutes: Any) -> str:
-    try:
-        m = max(0, int(minutes or 0))
-    except (TypeError, ValueError):
-        m = 0
-    if m < 1:
-        return "now"
-    if m < 60:
-        return f"{m}m"
-    h = m // 60
-    if h < 24:
-        return f"{h}h"
-    return f"{h // 24}d"
-
-
-def format_snooze_remaining(until_ms: Any, now_ms: float | None = None) -> str:
-    try:
-        until = float(until_ms)
-    except (TypeError, ValueError):
-        return ""
-    now = time.time() * 1000.0 if now_ms is None else float(now_ms)
-    diff_min = max(0, round((until - now) / 60000.0))
-    if diff_min < 60:
-        return f"in {diff_min}m"
-    dt = datetime.datetime.fromtimestamp(until / 1000.0)
-    return dt.strftime("%I:%M %p").lstrip("0")
-
-
-def tomorrow_morning_ms(now_dt: datetime.datetime | None = None) -> int:
-    base = now_dt or datetime.datetime.now()
-    nxt = (base + datetime.timedelta(days=1)).replace(
-        hour=9, minute=0, second=0, microsecond=0
-    )
-    return int(nxt.timestamp() * 1000)
-
-
-def format_geometry(width: int, height: int, x: int, y: int) -> str:
-    return f"{int(width)}x{int(height)}+{int(x)}+{int(y)}"
-
-
-def format_position(x: int, y: int) -> str:
-    return f"+{int(x)}+{int(y)}"
-
-
-def clamp_window_rect(
-    width: int,
-    height: int,
-    anchor_pos: tuple[int, int] | None,
-    work_area: tuple[int, int, int, int],
-    margin: int = EDGE_MARGIN_PX,
-    pad: int = 4,
-) -> tuple[int, int, tuple[int, int]]:
-    left, top, right, bottom = work_area
-    if anchor_pos is None:
-        x2 = right - margin
-        y2 = bottom - margin
-    else:
-        x2, y2 = anchor_pos
-
-    x = max(left + pad, min(right - width - pad, x2 - width))
-    y = max(top + pad, min(bottom - height - pad, y2 - height))
-    return x, y, (x + width, y + height)
-
-
-def format_received_time(email: dict[str, Any]) -> str:
-    return str(email.get("receivedDisplay") or email.get("timeText") or "").strip()
-
-
-def format_card_time(email: dict[str, Any], mode: str) -> str:
-    if mode == "snoozed" and email.get("snoozedUntil"):
-        return format_snooze_remaining(email.get("snoozedUntil"))
-    wait = format_wait(email.get("waitingMinutes"))
-    recv = format_received_time(email)
-    return f"{recv} · {wait}" if recv else wait
-
-
-def format_urgency_reason(email: dict[str, Any]) -> str:
-    direct = str(email.get("urgencyReason") or "").strip()
-    if direct:
-        return direct
-    reasons = email.get("reasons")
-    if isinstance(reasons, list):
-        return " · ".join(str(r).strip() for r in reasons if str(r).strip())[:160]
-    return ""
-
-
-def filter_emails(emails: list[dict[str, Any]], profile_filter: str | None) -> list[dict[str, Any]]:
-    if not profile_filter:
-        return list(emails)
-    return [e for e in emails if e.get("profileId") == profile_filter]
-
-
-def load_bridge_config(config_path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, Any] | None:
-    p = Path(config_path)
-    if not p.exists():
-        return None
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    token = str(raw.get("token") or "").strip()
-    if not token:
-        return None
-    host = str(raw.get("host") or "127.0.0.1").strip() or "127.0.0.1"
-    try:
-        port = int(raw.get("port") or 47821)
-    except (TypeError, ValueError):
-        port = 47821
-    return {
-        "host": host,
-        "port": port,
-        "token": token,
-        "baseUrl": f"http://{host}:{port}",
-    }
-
-
-# ---------------------------------------------------------------------------
-# Bridge HTTP client (stdlib http.client with keep-alive pooling)
-# ---------------------------------------------------------------------------
-
-class BridgeClient:
-    def __init__(self, config_path: str | Path = DEFAULT_CONFIG_PATH, timeout_sec: float = 5.0):
-        self.config_path = Path(config_path)
-        self.timeout_sec = timeout_sec
-        self._config: dict[str, Any] | None = None
-        self._config_mtime: float | None = None
-        self._conn_lock = threading.Lock()
-        self._conn: http.client.HTTPConnection | None = None
-        self._conn_key: tuple[str, int] | None = None
-
-    def _close_conn_locked(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            self._conn = None
-            self._conn_key = None
-
-    def close(self) -> None:
-        with self._conn_lock:
-            self._close_conn_locked()
-
-    def _get_config(self, force_reload: bool = False) -> dict[str, Any] | None:
-        try:
-            mtime = self.config_path.stat().st_mtime if self.config_path.exists() else None
-        except OSError:
-            mtime = None
-
-        if force_reload or self._config is None or mtime != self._config_mtime:
-            self._config = load_bridge_config(self.config_path)
-            self._config_mtime = mtime
-        return self._config
-
-    def _request(
-        self,
-        method: str,
-        route: str,
-        body: dict[str, Any] | None = None,
-        retry_reload: bool = True,
-        retry_conn: bool = True,
-    ) -> dict[str, Any]:
-        cfg = self._get_config(force_reload=False)
-        if not cfg:
-            return {
-                "ok": False,
-                "status": "unconfigured",
-                "error": "bridge/data/config.json not found yet. Run start-bridge.bat first.",
-            }
-
-        host = str(cfg["host"])
-        port = int(cfg["port"])
-        key = (host, port)
-        headers = {
-            "X-MailPulse-Token": cfg["token"],
-            "Connection": "keep-alive",
-        }
-        data_bytes = None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            data_bytes = json.dumps(body).encode("utf-8")
-
-        try:
-            with self._conn_lock:
-                if self._conn is None or self._conn_key != key:
-                    self._close_conn_locked()
-                    self._conn = http.client.HTTPConnection(host, port, timeout=self.timeout_sec)
-                    self._conn_key = key
-                conn = self._conn
-                try:
-                    conn.request(method, route, body=data_bytes, headers=headers)
-                    resp = conn.getresponse()
-                    raw_bytes = resp.read()
-                    status_code = resp.status
-                    will_close = resp.will_close
-                except (
-                    http.client.RemoteDisconnected,
-                    http.client.BadStatusLine,
-                    BrokenPipeError,
-                    ConnectionResetError,
-                    ConnectionAbortedError,
-                ):
-                    self._close_conn_locked()
-                    if retry_conn:
-                        pass  # Retry outside lock below
-                    else:
-                        raise
-                    status_code = -1
-                    raw_bytes = b""
-                    will_close = True
-                else:
-                    if will_close:
-                        self._close_conn_locked()
-
-            if status_code == -1:
-                return self._request(method, route, body=body, retry_reload=retry_reload, retry_conn=False)
-
-            if status_code == 401 and retry_reload:
-                self._get_config(force_reload=True)
-                return self._request(method, route, body=body, retry_reload=False, retry_conn=retry_conn)
-            if status_code == 401:
-                return {
-                    "ok": False,
-                    "status": "unauthorized",
-                    "httpStatus": 401,
-                    "error": "Pairing token rejected by bridge. Restart start-bridge.bat.",
-                }
-            if status_code >= 400:
-                return {
-                    "ok": False,
-                    "status": "offline",
-                    "httpStatus": status_code,
-                    "error": f"Bridge returned HTTP {status_code}",
-                }
-
-            raw_text = raw_bytes.decode("utf-8")
-            parsed = json.loads(raw_text) if raw_text else {}
-            return {"ok": True, "status": "connected", "data": parsed, "httpStatus": status_code}
-        except (OSError, TimeoutError, http.client.HTTPException, json.JSONDecodeError) as err:
-            with self._conn_lock:
-                self._close_conn_locked()
-            if retry_reload:
-                self._get_config(force_reload=True)
-            return {
-                "ok": False,
-                "status": "offline",
-                "error": f"Bridge offline ({err}). Start start-bridge.bat.",
-            }
-
-    def fetch_state(self, since_version: int = -1) -> dict[str, Any]:
-        qs = urllib.parse.urlencode({"sinceVersion": str(int(since_version))})
-        return self._request("GET", f"/api/state?{qs}")
-
-    def send_action(
-        self,
-        email_id: str,
-        action: str,
-        minutes: int | None = None,
-        until: int | None = None,
-    ) -> dict[str, Any]:
-        encoded = urllib.parse.quote(email_id, safe="")
-        payload: dict[str, Any] = {"action": action}
-        if minutes is not None:
-            payload["minutes"] = int(minutes)
-        if until is not None:
-            payload["until"] = int(until)
-        return self._request("POST", f"/api/emails/{encoded}/action", body=payload)
-
-    def dismiss_filtered(self) -> dict[str, Any]:
-        return self._request("POST", "/api/emails/dismiss-filtered", body={})
-
-    def focus_profile(self, profile_id: str, email_id: str | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {"profileId": profile_id}
-        if email_id:
-            payload["emailId"] = email_id
-        return self._request("POST", "/api/focus-profile", body=payload)
-
-    def ack_reminders(self, email_ids: list[str]) -> dict[str, Any]:
-        return self._request("POST", "/api/reminders/ack", body={"emailIds": list(email_ids)})
-
-    def add_goal(self, text: str, linked_email_id: str | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {"text": str(text).strip()}
-        if linked_email_id:
-            payload["linkedEmailId"] = linked_email_id
-        return self._request("POST", "/api/goals", body=payload)
-
-    def goal_action(self, goal_id: str, action: str) -> dict[str, Any]:
-        encoded = urllib.parse.quote(goal_id, safe="")
-        return self._request("POST", f"/api/goals/{encoded}/action", body={"action": action})
-
-    def carry_over_goals(self) -> dict[str, Any]:
-        return self._request("POST", "/api/goals/carry-over", body={})
-
-    def send_goal_recap(self) -> dict[str, Any]:
-        return self._request("POST", "/api/goals/send-recap", body={})
-
-    def ack_goal_reminder(self, kind: str = "checkin") -> dict[str, Any]:
-        return self._request("POST", "/api/goals/ack", body={"kind": kind})
-
-
-# ---------------------------------------------------------------------------
-# Windows integration (DPI, Win11 rounded corners, work area, mutex)
-# ---------------------------------------------------------------------------
-
-_MUTEX_HANDLE: Any = None
-
-
-def acquire_single_instance_mutex(name: str = MUTEX_NAME) -> bool:
-    """Return True if we are the sole instance; False if another instance exists."""
-    global _MUTEX_HANDLE
-    if os.name != "nt":
-        return True
-    try:
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.CreateMutexW(None, False, name)
-        last_err = kernel32.GetLastError()
-        _MUTEX_HANDLE = handle
-        return last_err != ERROR_ALREADY_EXISTS
-    except Exception:
-        return True
-
-
-def enable_dpi_awareness() -> None:
-    if os.name != "nt":
-        return
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
-def apply_win11_rounded_corners(win: tk.Misc) -> None:
-    if os.name != "nt":
-        return
-    try:
-        win.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
-        pref = ctypes.c_int(DWMWCP_ROUND)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            ctypes.byref(pref),
-            ctypes.sizeof(pref),
-        )
-    except Exception:
-        pass
-
-
-def get_work_area(
-    win: tk.Misc, point: tuple[int, int] | None = None
-) -> tuple[int, int, int, int]:
-    """Return (left, top, right, bottom) of the monitor work area containing point (or primary)."""
-    if os.name == "nt":
-        user32 = ctypes.windll.user32
-        if point is not None:
-            try:
-                user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
-                user32.MonitorFromPoint.restype = wintypes.HMONITOR
-                user32.GetMonitorInfoW.argtypes = [
-                    wintypes.HMONITOR,
-                    ctypes.POINTER(MONITORINFO),
-                ]
-                user32.GetMonitorInfoW.restype = wintypes.BOOL
-                pt = wintypes.POINT(int(point[0]), int(point[1]))
-                hmon = user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
-                if hmon:
-                    mi = MONITORINFO()
-                    mi.cbSize = ctypes.sizeof(MONITORINFO)
-                    if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-                        rc = mi.rcWork
-                        if rc.right > rc.left and rc.bottom > rc.top:
-                            return int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
-            except Exception:
-                pass
-        try:
-            rect = wintypes.RECT()
-            ok = user32.SystemParametersInfoW(
-                SPI_GETWORKAREA, 0, ctypes.byref(rect), 0
-            )
-            if ok and rect.right > rect.left and rect.bottom > rect.top:
-                return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
-        except Exception:
-            pass
-    w = win.winfo_screenwidth()
-    h = win.winfo_screenheight()
-    return 0, 0, w, max(200, h - 48)
-
-
-# ---------------------------------------------------------------------------
-# UI helpers
-# ---------------------------------------------------------------------------
-
-def _make_button(
-    parent: tk.Misc,
-    text: str,
-    command: Callable[[], None],
-    bg: str = BG_BTN,
-    hover_bg: str = BG_BTN_HOVER,
-    fg: str = FG_PRIMARY,
-    font: tuple[Any, ...] = ("Segoe UI", 8, "bold"),
-    padx: int = 8,
-    pady: int = 3,
-    **kwargs: Any,
-) -> tk.Label:
-    """Flat, crisp dark-theme button using tk.Label (avoids ugly Win32 borders)."""
-    btn = tk.Label(
-        parent,
-        text=text,
-        bg=bg,
-        fg=fg,
-        font=font,
-        padx=padx,
-        pady=pady,
-        cursor="hand2",
-        **kwargs,
-    )
-    btn._btn_bg = bg  # type: ignore[attr-defined]
-    btn._btn_hover_bg = hover_bg  # type: ignore[attr-defined]
-    btn.bind("<Enter>", lambda _e, b=btn: b.configure(bg=b._btn_hover_bg))  # type: ignore[attr-defined]
-    btn.bind("<Leave>", lambda _e, b=btn: b.configure(bg=b._btn_bg))  # type: ignore[attr-defined]
-    btn.bind("<Button-1>", lambda _e: command())
-    return btn
-
-
-def _update_button(
-    btn: tk.Label,
-    *,
-    text: str | None = None,
-    bg: str | None = None,
-    hover_bg: str | None = None,
-    fg: str | None = None,
-) -> None:
-    cfg: dict[str, Any] = {}
-    if text is not None:
-        cfg["text"] = text
-    if bg is not None:
-        btn._btn_bg = bg  # type: ignore[attr-defined]
-        cfg["bg"] = bg
-    if hover_bg is not None:
-        btn._btn_hover_bg = hover_bg  # type: ignore[attr-defined]
-    if fg is not None:
-        cfg["fg"] = fg
-    if cfg:
-        btn.configure(**cfg)
-
-
-def _priority_color(priority: str) -> str:
-    if priority == "critical":
-        return COLOR_CRITICAL
-    if priority == "high":
-        return COLOR_HIGH
-    if priority == "normal":
-        return BORDER_ACCENT
-    return COLOR_OFFLINE
-
-
-def get_toast_header_meta(email: dict[str, Any]) -> tuple[str, str]:
-    prio = str(email.get("priority") or "normal")
-    is_new = bool(email.get("isNewArrival"))
-    is_actionable = bool(email.get("needsReply") or email.get("flagged") or email.get("boosted"))
-    if prio == "critical":
-        return (COLOR_CRITICAL, "URGENT" if is_actionable else "URGENT · FYI")
-    if prio == "high":
-        return (COLOR_HIGH, "NEEDS REPLY" if is_actionable else "IMPORTANT FYI")
-    if is_new:
-        return (BORDER_ACCENT, "NEW EMAIL")
-    return (COLOR_HIGH, "NEEDS REPLY" if is_actionable else "FYI")
-
-
-def get_loop_badge_text(email: dict[str, Any]) -> str:
-    if email.get("boosted") or email.get("flagged"):
-        return ""
-    if email.get("isPassiveLoop"):
-        if email.get("recipientRole") == "cc" or email.get("involvement") == "cc_fyi":
-            return "CC"
-        if email.get("involvement") == "self_sent":
-            return "SENT"
-        return "IN LOOP"
-    if email.get("recipientRole") == "cc":
-        return "CC"
-    return ""
-
+# Ensure repo root is importable when run directly (`python desktop/widget.py`)
+# or loaded via importlib.util.spec_from_file_location (where __package__ is empty).
+_ROOT_DIR = str(Path(__file__).resolve().parent.parent)
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+from desktop.cards import (
+    build_email_card,
+    get_loop_badge_text,
+    get_toast_header_meta,
+)
+from desktop.client import (
+    BridgeClient,
+    clamp_saved_position_to_bounds,
+    clamp_window_rect,
+    compute_dnd_expiry,
+    filter_emails,
+    format_card_time,
+    format_dnd_status,
+    format_geometry,
+    format_position,
+    format_received_time,
+    format_snooze_remaining,
+    format_urgency_reason,
+    format_wait,
+    is_dnd_active,
+    load_bridge_config,
+    load_ui_prefs,
+    save_ui_prefs,
+    tomorrow_morning_ms,
+)
+from desktop.goals_tab import ensure_goals_skeleton, update_goals_tab
+from desktop.theme import (
+    BG_BASE,
+    BG_BTN,
+    BG_BTN_HOVER,
+    BG_CARD,
+    BG_DONE,
+    BG_DONE_HOVER,
+    BG_PRIMARY,
+    BG_PRIMARY_HOVER,
+    BG_SURFACE,
+    BORDER_ACCENT,
+    BORDER_SUBTLE,
+    COLOR_CRITICAL,
+    COLOR_HIGH,
+    COLOR_OFFLINE,
+    COLOR_OK,
+    DEFAULT_CONFIG_PATH,
+    DRAWER_HEIGHT,
+    DRAWER_WIDTH,
+    EDGE_MARGIN_PX,
+    FALLBACK_POLL_INTERVAL_SEC,
+    FG_MUTED,
+    FG_PRIMARY,
+    FG_SECONDARY,
+    FG_TAG,
+    PAGE_SIZE,
+    POLL_INTERVAL_SEC,
+    QUEUE_DRAIN_MS,
+    ROOT_DIR,
+    SSE_RECONNECT_BASE_SEC,
+    SSE_RECONNECT_MAX_SEC,
+    TOAST_AUTO_HIDE_MS,
+    TOAST_WIDTH,
+    make_button as _make_button,
+    priority_color as _priority_color,
+    update_button as _update_button,
+)
+from desktop.toasts import (
+    hide_toast,
+    reposition_toast,
+    show_email_toast,
+    show_goal_toast,
+)
+from desktop.win32 import (
+    CREATE_NO_WINDOW,
+    DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+    ERROR_ALREADY_EXISTS,
+    IDI_APPLICATION,
+    MONITOR_DEFAULTTONEAREST,
+    MUTEX_NAME,
+    NIF_ICON,
+    NIF_MESSAGE,
+    NIF_TIP,
+    NIM_ADD,
+    NIM_DELETE,
+    SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
+    SPI_GETWORKAREA,
+    SystemTrayIcon,
+    WM_CLOSE,
+    WM_DESTROY,
+    WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP,
+    WM_RBUTTONUP,
+    WM_TRAYICON,
+    WM_USER,
+    acquire_single_instance_mutex,
+    apply_win11_rounded_corners,
+    enable_dpi_awareness,
+    get_virtual_screen_bounds,
+    get_work_area,
+)
 
 # ---------------------------------------------------------------------------
 # Desktop Assistant Application
@@ -576,10 +137,12 @@ class MailPulseDesktopWidget:
         client: BridgeClient,
         smoke_test: bool = False,
         start_poller: bool = True,
+        ui_prefs_path: str | Path | None = None,
     ):
         self.root = root
         self.client = client
         self.smoke_test = smoke_test
+        self._interactive = start_poller and not smoke_test
 
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.stop_event = threading.Event()
@@ -588,18 +151,22 @@ class MailPulseDesktopWidget:
         # App state
         self.expanded = False
         self.pinned = True
-        self.active_tab = "needsReply"  # needsReply | allUnread | snoozed
+        self.hidden = False
+        self.dnd_until_ms: int | None = None
+        self.active_tab = "needsReply"  # needsReply | goals | allUnread | snoozed | filtered
         self.profile_filter: str | None = None
         self.open_snooze_id: str | None = None
         self.conn_status = "offline" if not smoke_test else "connected"
         self.conn_message = "Connecting to local MailPulse bridge…"
         self.state: dict[str, Any] | None = None
-        self.last_version = -1
+        self._version_lock = threading.Lock()
+        self._last_version = -1
         self.notice_text = ""
         self._notice_after_id: str | None = None
         self._pending_actions = 0
         self._action_seq = 0
         self._visible_limit = PAGE_SIZE
+        self._current_visible_emails: list[dict[str, Any]] = []
 
         # Toast tracking
         self.toast_win: tk.Toplevel | None = None
@@ -607,12 +174,28 @@ class MailPulseDesktopWidget:
         self.seen_toast_keys: set[str] = set()
         self.toast_email: dict[str, Any] | None = None
         self.goal_entry_var = tk.StringVar(value="")
+        self.search_query_var = tk.StringVar(value="")
+
+        # UI preferences persistence (isolated from nonexistent temp test config paths)
+        if ui_prefs_path is not None:
+            self._ui_prefs_path: Path | None = Path(ui_prefs_path)
+        elif not smoke_test and (
+            client.config_path == DEFAULT_CONFIG_PATH or client.config_path.exists()
+        ):
+            self._ui_prefs_path = client.config_path.parent / "widget-ui.json"
+        else:
+            self._ui_prefs_path = None
 
         # Drag state
         self._drag_origin: tuple[int, int, int, int] | None = None
         self._drag_moved = False
         self.anchor_pos: tuple[int, int] | None = None  # bottom-right (x2, y2) of window
         self._last_geom: tuple[int, int, int, int] | None = None  # (w, h, x, y)
+        self._saved_pos: tuple[int, int] | None = None
+        self._tray: SystemTrayIcon | None = None
+
+        # Restore persisted UI preferences before initial window placement
+        self._load_ui_prefs()
 
         # Main window setup
         self.root.title("MailPulse")
@@ -633,18 +216,24 @@ class MailPulseDesktopWidget:
         self._pill_row: tk.Frame | None = None
         self._pill_dot: tk.Label | None = None
         self._pill_label: tk.Label | None = None
+        self._pill_dnd_btn: tk.Label | None = None
         self._pill_profile_dots: list[tk.Label] = []
         self._pill_close_btn: tk.Label | None = None
         self._pill_sig: tuple[Any, ...] | None = None
 
         self._pin_btn: tk.Label | None = None
         self._pin_sig: bool | None = None
+        self._dnd_btn: tk.Label | None = None
+        self._dnd_sig: bool | None = None
         self._chips_wrapper: tk.Frame | None = None
         self._chips_row: tk.Frame | None = None
         self._chips_sig: tuple[Any, ...] | None = None
         self._tabs_row: tk.Frame | None = None
         self._tab_buttons: dict[str, tk.Label] = {}
         self._tabs_sig: dict[str, tuple[str, bool]] = {}
+        self._search_row: tk.Frame | None = None
+        self._search_entry: tk.Entry | None = None
+        self._search_clear_btn: tk.Label | None = None
         self._offline_banner: tk.Frame | None = None
         self._offline_label: tk.Label | None = None
         self._offline_sig: tuple[bool, str] | None = None
@@ -669,26 +258,33 @@ class MailPulseDesktopWidget:
         self._filtered_bar_sig: int | None = None
         self._show_more_btn: tk.Label | None = None
         self._show_more_sig: int | None = None
-        self._last_tab_filter: tuple[str, str | None, bool] | None = None
+        self._last_tab_filter: tuple[Any, ...] | None = None
 
         self._goals_widgets: dict[str, Any] | None = None
         self._goals_sc_sig: tuple[Any, ...] | None = None
         self._goals_list_sig: tuple[Any, ...] | None = None
         self._goals_entry: tk.Entry | None = None
 
-        # Single root-level mouse wheel handler (avoids ~800 recursive child bindings)
+        # Global bindings (single root-level mouse wheel + keyboard shortcuts)
         self.root.bind("<MouseWheel>", self._handle_root_mousewheel)
+        self.root.bind("<Escape>", self._on_escape_key)
+        self.root.bind("<Control-f>", self._on_ctrl_f_key)
+        self.root.bind("<Control-F>", self._on_ctrl_f_key)
+        self.root.bind("<Return>", self._on_return_key)
 
         if self.smoke_test:
             self._seed_smoke_state()
 
         self._render_main()
         apply_win11_rounded_corners(self.root)
-        self.root.protocol("WM_DELETE_WINDOW", self.quit_app)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_requested)
 
         if not self.smoke_test and start_poller:
             self._poller = threading.Thread(target=self._poll_loop, daemon=True)
             self._poller.start()
+            self._sse_thread = threading.Thread(target=self._sse_loop, daemon=True)
+            self._sse_thread.start()
+            self._start_tray_icon()
             self.root.after(QUEUE_DRAIN_MS, self._drain_queue)
         elif self.smoke_test:
             # Render both pill and expanded drawer to verify layout, then exit 0
@@ -737,18 +333,107 @@ class MailPulseDesktopWidget:
         if self.expanded and self._canvas and self._canvas.winfo_exists() and self._canvas.winfo_ismapped():
             self._canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
+    def _load_ui_prefs(self) -> None:
+        if not self._ui_prefs_path:
+            return
+        prefs = load_ui_prefs(self._ui_prefs_path)
+        if not prefs:
+            return
+        if isinstance(prefs.get("pinned"), bool):
+            self.pinned = prefs["pinned"]
+        if isinstance(prefs.get("expanded"), bool) and not self.smoke_test:
+            self.expanded = prefs["expanded"]
+        dnd = prefs.get("dndUntilMs")
+        if is_dnd_active(dnd):
+            self.dnd_until_ms = int(float(dnd))
+        else:
+            self.dnd_until_ms = None
+        sx = prefs.get("x")
+        sy = prefs.get("y")
+        if isinstance(sx, (int, float)) and isinstance(sy, (int, float)):
+            self._saved_pos = (int(sx), int(sy))
+        ax = prefs.get("anchorX")
+        ay = prefs.get("anchorY")
+        if isinstance(ax, (int, float)) and isinstance(ay, (int, float)):
+            self.anchor_pos = (int(ax), int(ay))
+
+    def _save_ui_prefs(self) -> None:
+        if not self._ui_prefs_path or self.smoke_test:
+            return
+        data: dict[str, Any] = {
+            "expanded": bool(self.expanded),
+            "pinned": bool(self.pinned),
+            "dndUntilMs": self.dnd_until_ms if is_dnd_active(self.dnd_until_ms) else None,
+        }
+        if self._last_geom is not None:
+            _w, _h, gx, gy = self._last_geom
+            data["x"] = int(gx)
+            data["y"] = int(gy)
+        if self.anchor_pos is not None:
+            data["anchorX"] = int(self.anchor_pos[0])
+            data["anchorY"] = int(self.anchor_pos[1])
+        save_ui_prefs(self._ui_prefs_path, data)
+
+    def _start_tray_icon(self) -> None:
+        if os.name != "nt":
+            return
+        try:
+            tray = SystemTrayIcon(
+                tooltip="MailPulse — Outlook Assistant",
+                on_left_click=lambda: self.ui_queue.put(("tray_toggle", None)),
+                on_right_click=lambda x, y: self.ui_queue.put(("tray_menu", (x, y))),
+            )
+            if tray.start():
+                self._tray = tray
+        except Exception:
+            self._tray = None
+
     def _poll_loop(self) -> None:
         while not self.stop_event.is_set():
             seq = self._action_seq
             res = self.client.fetch_state(since_version=self.last_version)
             self.ui_queue.put(("poll", (res, seq)))
-            self.refresh_event.wait(timeout=POLL_INTERVAL_SEC)
+            self.refresh_event.wait(timeout=FALLBACK_POLL_INTERVAL_SEC)
             self.refresh_event.clear()
+
+    def _sse_loop(self) -> None:
+        backoff = SSE_RECONNECT_BASE_SEC
+        while not self.stop_event.is_set():
+            def on_sse_event(ev_name: str, _data: str) -> None:
+                if ev_name in ("hello", "update", "focus"):
+                    self.refresh_event.set()
+
+            reason = self.client.stream_events(self.stop_event, on_sse_event, timeout_sec=45.0)
+            if self.stop_event.is_set() or reason == "stopped":
+                break
+            if reason == "eof":
+                backoff = SSE_RECONNECT_BASE_SEC
+            self.stop_event.wait(timeout=backoff)
+            backoff = min(SSE_RECONNECT_MAX_SEC, backoff * 2.0)
 
     def _trigger_refresh(self, force: bool = False) -> None:
         if force:
             self.last_version = -1
         self.refresh_event.set()
+
+    @property
+    def last_version(self) -> int:
+        with self._version_lock:
+            return self._last_version
+
+    @last_version.setter
+    def last_version(self, value: int) -> None:
+        with self._version_lock:
+            self._last_version = int(value)
+
+    def _bump_last_version(self, candidate: int) -> None:
+        with self._version_lock:
+            self._last_version = max(self._last_version, int(candidate))
+
+    def _run_goal_mutation(self, fn: Callable[[], dict[str, Any]], msg: str) -> None:
+        self._action_seq += 1
+        self._pending_actions += 1
+        self._run_async(fn, "goal_done", meta=msg)
 
     def _run_async(self, fn: Callable[[], dict[str, Any]], tag: str, meta: Any = None) -> None:
         def worker() -> None:
@@ -778,7 +463,7 @@ class MailPulseDesktopWidget:
                     if res.get("ok"):
                         if isinstance(res.get("data"), dict) and res["data"].get("version") is not None:
                             try:
-                                self.last_version = max(self.last_version, int(res["data"]["version"]))
+                                self._bump_last_version(int(res["data"]["version"]))
                             except (TypeError, ValueError):
                                 pass
                         if self._pending_actions == 0:
@@ -796,13 +481,50 @@ class MailPulseDesktopWidget:
                     res, msg = payload
                     self._pending_actions = max(0, self._pending_actions - 1)
                     if res.get("ok"):
+                        data = res.get("data")
+                        applied_inline = False
+                        if isinstance(data, dict):
+                            if data.get("version") is not None:
+                                try:
+                                    self._bump_last_version(int(data["version"]))
+                                except (TypeError, ValueError):
+                                    pass
+                            if isinstance(self.state, dict) and isinstance(data.get("goals"), list) and isinstance(data.get("scorecard"), dict):
+                                self.state["goals"] = data["goals"]
+                                self.state["goalScorecard"] = data["scorecard"]
+                                counts = self.state.setdefault("counts", {})
+                                counts["goalsDone"] = data["scorecard"].get("goalsDone", 0)
+                                counts["goalsTotal"] = data["scorecard"].get("goalsTotal", 0)
+                                counts["goalsPending"] = data["scorecard"].get("goalsPending", 0)
+                                self._render_main()
+                                applied_inline = True
                         if msg:
                             self._show_notice(msg)
                         if self._pending_actions == 0:
-                            self._trigger_refresh(force=True)
+                            self._trigger_refresh(force=not applied_inline)
                     else:
                         self._show_notice(res.get("error") or "Goal action failed")
                         self._trigger_refresh(force=True)
+                elif kind == "recap_done":
+                    res, msg = payload
+                    if res.get("ok"):
+                        if msg:
+                            self._show_notice(msg)
+                    else:
+                        self._show_notice(res.get("error") or "Could not send recap")
+                elif kind == "draft_done":
+                    res, _eid = payload
+                    if res.get("ok") and isinstance(res.get("data"), dict) and res["data"].get("draft"):
+                        draft_text = str(res["data"]["draft"])
+                        self._copy_to_clipboard(draft_text)
+                        self._show_notice("Reply copied to clipboard!")
+                    else:
+                        self._show_notice(res.get("error") or "Could not draft reply")
+                elif kind == "tray_toggle":
+                    self._toggle_visibility()
+                elif kind == "tray_menu":
+                    tx, ty = payload
+                    self._popup_context_menu(tx, ty)
         except queue.Empty:
             pass
         if not self.stop_event.is_set():
@@ -983,9 +705,7 @@ class MailPulseDesktopWidget:
             counts["goalsPending"] = max(0, total_cnt - done_cnt)
             self._render_main()
 
-        self._action_seq += 1
-        self._pending_actions += 1
-        self._run_async(lambda: self.client.goal_action(goal_id, action), "goal_done", meta=msg)
+        self._run_goal_mutation(lambda: self.client.goal_action(goal_id, action), msg)
 
     def _open_email(self, email: dict[str, Any]) -> None:
         if self.toast_email and self.toast_email.get("id") == email.get("id"):
@@ -1014,6 +734,7 @@ class MailPulseDesktopWidget:
             self._trigger_refresh(force=False)
         self._render_main()
         apply_win11_rounded_corners(self.root)
+        self._save_ui_prefs()
 
     def _toggle_pin(self) -> None:
         self.pinned = not self.pinned
@@ -1022,11 +743,209 @@ class MailPulseDesktopWidget:
             self.toast_win.attributes("-topmost", self.pinned)
         if self._rendered_mode == "drawer":
             self._update_pin_button()
+        self._save_ui_prefs()
+
+    def _set_dnd(self, mode: str) -> None:
+        self.dnd_until_ms = compute_dnd_expiry(mode)
+        if is_dnd_active(self.dnd_until_ms):
+            self._hide_toast()
+            status_lbl = format_dnd_status(self.dnd_until_ms)
+            self._show_notice(f"Notifications muted: {status_lbl}")
+        else:
+            self._show_notice("DND turned off")
+        self._update_dnd_button()
+        if self._rendered_mode == "pill":
+            self._update_pill_ui()
+        self._save_ui_prefs()
+
+    def _update_dnd_button(self) -> None:
+        active = is_dnd_active(self.dnd_until_ms)
+        if not active and self.dnd_until_ms is not None:
+            self.dnd_until_ms = None
+        if not self._dnd_btn or self._dnd_sig == active:
+            return
+        self._dnd_sig = active
+        _update_button(
+            self._dnd_btn,
+            text="DND" if active else "Mute",
+            fg="#fcd34d" if active else FG_MUTED,
+        )
+
+    def _popup_dnd_menu(self, event: tk.Event[Any] | None = None) -> None:
+        menu = tk.Menu(self.root, tearoff=0, bg=BG_SURFACE, fg=FG_PRIMARY, activebackground=BG_PRIMARY, activeforeground="#ffffff")
+        menu.add_command(label="DND 1h", command=lambda: self._set_dnd("1h"))
+        menu.add_command(label="DND until tomorrow (9 AM)", command=lambda: self._set_dnd("tomorrow"))
+        menu.add_separator()
+        menu.add_command(label="Off", command=lambda: self._set_dnd("off"))
+        x = event.x_root if event is not None else self.root.winfo_rootx() + 20
+        y = event.y_root if event is not None else self.root.winfo_rooty() + 28
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _copy_to_clipboard(self, text: str) -> None:
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+        except tk.TclError:
+            pass
+
+    def _copy_pairing_token(self) -> None:
+        cfg = load_bridge_config(self.client.config_path)
+        if not cfg or not cfg.get("token"):
+            self._show_notice("Pairing token not found in config.json")
+            return
+        self._copy_to_clipboard(str(cfg["token"]))
+        self._show_notice("Pairing token copied!")
+
+    def _open_log_file(self, filename: str) -> None:
+        log_path = self.client.config_path.parent / filename
+        if not log_path.exists():
+            self._show_notice(f"{filename} not created yet")
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(str(log_path))  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", str(log_path)])
+        except Exception as exc:
+            self._show_notice(f"Could not open log: {exc}")
+
+    def _restart_bridge(self) -> None:
+        data_dir = self.client.config_path.parent
+        daemon_json = data_dir / "daemon.json"
+        if daemon_json.exists():
+            try:
+                sig = data_dir / "restart-bridge.signal"
+                sig.write_text("restart", encoding="utf-8")
+                self._show_notice("Restarting bridge via daemon…")
+                return
+            except OSError:
+                pass
+        def do_restart() -> dict[str, Any]:
+            self.client.shutdown_bridge()
+            time.sleep(0.4)
+            node_exe = shutil.which("node")
+            if not node_exe:
+                return {"ok": False, "error": "node not found in PATH"}
+            try:
+                subprocess.Popen(
+                    [node_exe, str(ROOT_DIR / "bridge" / "server.js")],
+                    cwd=str(ROOT_DIR),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                return {"ok": True}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        self._run_async(do_restart, "recap_done", meta="Bridge restarted")
+
+    def _toggle_visibility(self, show: bool | None = None) -> None:
+        target_hidden = (not self.hidden) if show is None else (not show)
+        self.hidden = target_hidden
+        try:
+            if self.hidden:
+                self._hide_toast()
+                self.root.withdraw()
+            else:
+                self.root.deiconify()
+                self.root.attributes("-topmost", self.pinned)
+                self.root.lift()
+        except tk.TclError:
+            pass
+
+    def _popup_context_menu(self, x: int, y: int) -> None:
+        menu = tk.Menu(self.root, tearoff=0, bg=BG_SURFACE, fg=FG_PRIMARY, activebackground=BG_PRIMARY, activeforeground="#ffffff")
+        menu.add_command(
+            label="Show Widget" if self.hidden else "Hide Widget",
+            command=self._toggle_visibility,
+        )
+        menu.add_separator()
+        dnd_sub = tk.Menu(menu, tearoff=0, bg=BG_SURFACE, fg=FG_PRIMARY, activebackground=BG_PRIMARY, activeforeground="#ffffff")
+        dnd_sub.add_command(label="DND 1h", command=lambda: self._set_dnd("1h"))
+        dnd_sub.add_command(label="DND until tomorrow (9 AM)", command=lambda: self._set_dnd("tomorrow"))
+        dnd_sub.add_command(label="Off", command=lambda: self._set_dnd("off"))
+        menu.add_cascade(label="Do Not Disturb", menu=dnd_sub)
+        menu.add_separator()
+        menu.add_command(label="Copy Pairing Token", command=self._copy_pairing_token)
+        menu.add_command(label="Open Bridge Log", command=lambda: self._open_log_file("bridge.log"))
+        menu.add_command(label="Open Widget Log", command=lambda: self._open_log_file("widget.log"))
+        menu.add_command(label="Restart Bridge", command=self._restart_bridge)
+        menu.add_separator()
+        menu.add_command(label="Quit MailPulse (Stop Bridge & Widget)", command=self.quit_mailpulse)
+        try:
+            menu.tk_popup(int(x), int(y))
+        finally:
+            menu.grab_release()
+
+    def _draft_reply_for_email(self, email_id: str) -> None:
+        self._show_notice("Drafting reply…")
+        self._run_async(lambda i=email_id: self.client.draft_reply(i), "draft_done", meta=email_id)
+
+    def _on_escape_key(self, _event: tk.Event[Any] | None = None) -> str | None:
+        if self.expanded:
+            self._toggle_expand(False)
+            return "break"
+        return None
+
+    def _on_ctrl_f_key(self, _event: tk.Event[Any] | None = None) -> str:
+        if not self.expanded:
+            self._toggle_expand(True)
+        if self.active_tab == "goals":
+            self.active_tab = "needsReply"
+            self._render_main()
+        if self._search_entry and self._search_entry.winfo_exists():
+            try:
+                self.root.focus_force()
+                self._search_entry.focus_set()
+                self._search_entry.selection_range(0, tk.END)
+            except tk.TclError:
+                pass
+        return "break"
+
+    def _on_return_key(self, _event: tk.Event[Any] | None = None) -> str | None:
+        focused = self.root.focus_get()
+        if self.active_tab == "goals" and focused is self._goals_entry:
+            return None
+        if self.expanded and self._current_visible_emails:
+            self._open_email(self._current_visible_emails[0])
+            return "break"
+        return None
+
+    def _on_close_requested(self) -> None:
+        if self._interactive:
+            self.quit_mailpulse()
+        else:
+            self.quit_app()
+
+    def quit_mailpulse(self) -> None:
+        """Cleanly stop both the bridge/daemon and the desktop widget."""
+        data_dir = self.client.config_path.parent
+        try:
+            if (data_dir / "daemon.json").exists():
+                (data_dir / "stop.signal").write_text("stop", encoding="utf-8")
+        except OSError:
+            pass
+        try:
+            self.client.shutdown_bridge()
+        except Exception:
+            pass
+        self.quit_app()
 
     def quit_app(self) -> None:
         self.stop_event.set()
         self.refresh_event.set()
         self._hide_toast()
+        if self._tray is not None:
+            try:
+                self._tray.stop()
+            except Exception:
+                pass
+            self._tray = None
         try:
             self.client.close()
         except Exception:
@@ -1039,6 +958,9 @@ class MailPulseDesktopWidget:
     # ------------------------------------------------------------------
     # Positioning & dragging
     # ------------------------------------------------------------------
+
+    def _get_work_area(self, point: tuple[int, int] | None = None) -> tuple[int, int, int, int]:
+        return get_work_area(self.root, point=point)
 
     def _current_reference_point(self) -> tuple[int, int] | None:
         if self._last_geom is not None:
@@ -1059,8 +981,20 @@ class MailPulseDesktopWidget:
         ):
             return
 
-        work_area = get_work_area(self.root, point=self._current_reference_point())
-        x, y, new_anchor = clamp_window_rect(width, height, self.anchor_pos, work_area)
+        work_area = self._get_work_area(point=self._current_reference_point())
+        if self._last_geom is None and self._saved_pos is not None:
+            vbounds = get_virtual_screen_bounds(self.root)
+            x, y, new_anchor = clamp_saved_position_to_bounds(
+                self._saved_pos[0],
+                self._saved_pos[1],
+                width,
+                height,
+                vbounds,
+                work_area=work_area,
+            )
+            self._saved_pos = None
+        else:
+            x, y, new_anchor = clamp_window_rect(width, height, self.anchor_pos, work_area)
         next_geom = (width, height, x, y)
         if force or self._last_geom != next_geom:
             self.root.geometry(format_geometry(width, height, x, y))
@@ -1098,7 +1032,9 @@ class MailPulseDesktopWidget:
             moved = self._drag_moved
             self._drag_origin = None
             self._drag_moved = False
-            if not moved and click_callback:
+            if moved:
+                self._save_ui_prefs()
+            elif click_callback:
                 click_callback()
 
         widget.bind("<ButtonPress-1>", on_press)
@@ -1110,8 +1046,13 @@ class MailPulseDesktopWidget:
     # ------------------------------------------------------------------
 
     def _maybe_show_toast(self, state: dict[str, Any]) -> None:
-        if self.expanded:
+        if self.expanded or self.hidden:
             return
+        if is_dnd_active(self.dnd_until_ms):
+            return
+        if self.dnd_until_ms is not None:
+            self.dnd_until_ms = None
+            self._update_dnd_button()
         due = state.get("dueReminders") or []
         candidate = next(
             (
@@ -1144,228 +1085,16 @@ class MailPulseDesktopWidget:
                 self._run_async(lambda k=str(gr.get("kind") or "checkin"): self.client.ack_goal_reminder(k), "ack_done")
 
     def _show_goal_toast(self, reminder: dict[str, Any]) -> None:
-        self._hide_toast()
-        sc = reminder.get("scorecard") or {}
-        win = tk.Toplevel(self.root)
-        win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        try:
-            win.attributes("-alpha", 0.97)
-        except tk.TclError:
-            pass
-        border_col = COLOR_OK if sc.get("allAchieved") else BORDER_ACCENT
-        win.configure(bg=border_col)
-        self.toast_win = win
-
-        inner = tk.Frame(win, bg=BG_BASE, padx=12, pady=10)
-        inner.pack(fill="both", expand=True, padx=1, pady=1)
-
-        top_row = tk.Frame(inner, bg=BG_BASE)
-        top_row.pack(fill="x")
-        tk.Label(top_row, text=str(reminder.get("title") or "Daily Goals"), bg=BG_BASE, fg=FG_TAG, font=("Segoe UI", 8, "bold")).pack(side="left")
-        _make_button(top_row, "×", self._hide_toast, bg=BG_BASE, hover_bg=BG_BTN, fg=FG_MUTED, font=("Segoe UI", 10, "bold"), padx=5, pady=0).pack(side="right")
-
-        msg = f"Goals: {sc.get('goalsDone', 0)}/{sc.get('goalsTotal', 0)} achieved\nReplies today: {sc.get('repliedToday', 0)} done · {sc.get('pendingReplies', 0)} pending"
-        tk.Label(inner, text=msg, bg=BG_BASE, fg=FG_PRIMARY, font=("Segoe UI", 8), justify="left", anchor="w").pack(fill="x", pady=(6, 8))
-
-        btn_row = tk.Frame(inner, bg=BG_BASE)
-        btn_row.pack(fill="x")
-        _make_button(
-            btn_row,
-            "Open Goals",
-            lambda: (setattr(self, "active_tab", "goals"), self._toggle_expand(True)),
-            bg=BG_PRIMARY,
-            hover_bg=BG_PRIMARY_HOVER,
-        ).pack(side="left")
-
-        win.update_idletasks()
-        self._reposition_toast()
-        apply_win11_rounded_corners(win)
-        self._toast_after_id = self.root.after(TOAST_AUTO_HIDE_MS, self._hide_toast)
+        show_goal_toast(self, reminder)
 
     def _show_toast(self, email: dict[str, Any]) -> None:
-        self._hide_toast()
-        self.toast_email = email
-        prio = str(email.get("priority") or "normal")
-        border_col, prio_lbl = get_toast_header_meta(email)
-
-        win = tk.Toplevel(self.root)
-        win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        try:
-            win.attributes("-alpha", 0.97)
-        except tk.TclError:
-            pass
-        win.configure(bg=border_col)
-        self.toast_win = win
-
-        inner = tk.Frame(win, bg=BG_BASE, padx=12, pady=10)
-        inner.pack(fill="both", expand=True, padx=1, pady=1)
-
-        top_row = tk.Frame(inner, bg=BG_BASE)
-        top_row.pack(fill="x")
-
-        pcolor = email.get("profileColor") or BORDER_ACCENT
-        badge = tk.Frame(top_row, bg=BG_BTN, padx=6, pady=1)
-        badge.pack(side="left")
-        tk.Label(badge, text="●", bg=BG_BTN, fg=pcolor, font=("Segoe UI", 8)).pack(side="left", padx=(0, 3))
-        tk.Label(
-            badge,
-            text=str(email.get("profileName") or "Outlook"),
-            bg=BG_BTN,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 8, "bold"),
-        ).pack(side="left")
-
-        tk.Label(
-            top_row,
-            text=prio_lbl,
-            bg=BG_BASE,
-            fg=border_col,
-            font=("Segoe UI", 7, "bold"),
-        ).pack(side="left", padx=(7, 0))
-
-        _make_button(
-            top_row,
-            "×",
-            self._hide_toast,
-            bg=BG_BASE,
-            hover_bg=BG_BTN,
-            fg=FG_MUTED,
-            font=("Segoe UI", 10, "bold"),
-            padx=5,
-            pady=0,
-        ).pack(side="right")
-
-        tk.Label(
-            inner,
-            text=str(email.get("sender") or "Unknown sender"),
-            bg=BG_BASE,
-            fg=FG_SECONDARY,
-            font=("Segoe UI", 8, "bold"),
-            anchor="w",
-        ).pack(fill="x", pady=(6, 0))
-
-        recv = format_received_time(email)
-        if recv:
-            tk.Label(
-                inner,
-                text=f"Received: {recv}",
-                bg=BG_BASE,
-                fg=FG_MUTED,
-                font=("Segoe UI", 7),
-                anchor="w",
-            ).pack(fill="x", pady=(1, 0))
-
-        tk.Label(
-            inner,
-            text=str(email.get("subject") or "(No subject)"),
-            bg=BG_BASE,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 9, "bold"),
-            wraplength=TOAST_WIDTH - 32,
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(1, 2))
-
-        summary = str(email.get("summary") or "").strip()
-        if summary:
-            tk.Label(
-                inner,
-                text=summary,
-                bg=BG_BASE,
-                fg=FG_SECONDARY,
-                font=("Segoe UI", 8),
-                wraplength=TOAST_WIDTH - 32,
-                justify="left",
-                anchor="w",
-            ).pack(fill="x", pady=(0, 3))
-
-        why_text = format_urgency_reason(email)
-        if why_text:
-            why_fg = "#fca5a5" if prio == "critical" else ("#fcd34d" if prio == "high" else FG_SECONDARY)
-            why_prefix = "Why urgent: " if prio == "critical" else "Why: "
-            tk.Label(
-                inner,
-                text=f"{why_prefix}{why_text}",
-                bg=BG_BASE,
-                fg=why_fg,
-                font=("Segoe UI", 7, "bold"),
-                wraplength=TOAST_WIDTH - 32,
-                justify="left",
-                anchor="w",
-            ).pack(fill="x", pady=(0, 6))
-
-        btn_row = tk.Frame(inner, bg=BG_BASE)
-        btn_row.pack(fill="x", pady=(2, 0))
-
-        _make_button(
-            btn_row,
-            "Open",
-            lambda e=email: self._open_email(e),
-            bg=BG_PRIMARY,
-            hover_bg=BG_PRIMARY_HOVER,
-        ).pack(side="left", padx=(0, 5))
-        _make_button(
-            btn_row,
-            "Snooze 30m",
-            lambda eid=email["id"]: self._perform_action(eid, "snooze", minutes=30),
-        ).pack(side="left", padx=(0, 5))
-        _make_button(
-            btn_row,
-            "Done ✓",
-            lambda eid=email["id"]: self._perform_action(eid, "done"),
-            bg=BG_DONE,
-            hover_bg=BG_DONE_HOVER,
-        ).pack(side="left")
-
-        win.update_idletasks()
-        self._reposition_toast()
-        apply_win11_rounded_corners(win)
-        self._toast_after_id = self.root.after(TOAST_AUTO_HIDE_MS, self._hide_toast)
+        show_email_toast(self, email)
 
     def _reposition_toast(self) -> None:
-        if not self.toast_win or not self.toast_win.winfo_exists():
-            return
-        self.toast_win.update_idletasks()
-        tw = TOAST_WIDTH
-        th = max(120, self.toast_win.winfo_reqheight())
-        if self._last_geom is not None:
-            rw, rh, rx, ry = self._last_geom
-        else:
-            self.root.update_idletasks()
-            rx = self.root.winfo_x()
-            ry = self.root.winfo_y()
-            rw = self.root.winfo_width()
-            rh = self.root.winfo_height()
-        left, top, right, bottom = get_work_area(
-            self.root, point=(rx + rw // 2, ry + rh // 2)
-        )
-        x = max(left + 4, min(right - tw - 4, rx + rw - tw))
-        y = ry - th - 10
-        if y < top + 4:
-            y = min(bottom - th - 4, ry + rh + 10)
-        y = max(top + 4, y)
-        self.toast_win.geometry(format_geometry(tw, th, x, y))
+        reposition_toast(self)
 
     def _hide_toast(self) -> None:
-        if self._toast_after_id:
-            try:
-                self.root.after_cancel(self._toast_after_id)
-            except tk.TclError:
-                pass
-            self._toast_after_id = None
-        if self.toast_win and self.toast_win.winfo_exists():
-            try:
-                self.toast_win.destroy()
-            except tk.TclError:
-                pass
-        self.toast_win = None
-        self.toast_email = None
-
-    # ------------------------------------------------------------------
-    # Main rendering (persistent pill & drawer with in-place updates)
-    # ------------------------------------------------------------------
+        hide_toast(self)
 
     def _clear_shell(self) -> None:
         for child in self.shell.winfo_children():
@@ -1375,18 +1104,24 @@ class MailPulseDesktopWidget:
         self._pill_row = None
         self._pill_dot = None
         self._pill_label = None
+        self._pill_dnd_btn = None
         self._pill_profile_dots = []
         self._pill_close_btn = None
         self._pill_sig = None
 
         self._pin_btn = None
         self._pin_sig = None
+        self._dnd_btn = None
+        self._dnd_sig = None
         self._chips_wrapper = None
         self._chips_row = None
         self._chips_sig = None
         self._tabs_row = None
         self._tab_buttons = {}
         self._tabs_sig = {}
+        self._search_row = None
+        self._search_entry = None
+        self._search_clear_btn = None
         self._offline_banner = None
         self._offline_label = None
         self._offline_sig = None
@@ -1453,7 +1188,7 @@ class MailPulseDesktopWidget:
         close_btn = _make_button(
             row,
             "×",
-            self.quit_app,
+            self._on_close_requested,
             bg=BG_BASE,
             hover_bg=BG_BTN,
             fg=FG_MUTED,
@@ -1461,7 +1196,21 @@ class MailPulseDesktopWidget:
             padx=5,
             pady=0,
         )
-        close_btn.pack(side="right", padx=(6, 0))
+        close_btn.pack(side="right", padx=(4, 0))
+
+        dnd_pill_btn = _make_button(
+            row,
+            "🔕" if is_dnd_active(self.dnd_until_ms) else "🔔",
+            lambda: None,
+            bg=BG_BASE,
+            hover_bg=BG_BTN,
+            fg="#fcd34d" if is_dnd_active(self.dnd_until_ms) else FG_MUTED,
+            font=("Segoe UI", 8),
+            padx=3,
+            pady=0,
+        )
+        dnd_pill_btn.bind("<Button-1>", self._popup_dnd_menu)
+        dnd_pill_btn.pack(side="right", padx=(4, 0))
 
         profile_dots: list[tk.Label] = []
         for _ in range(4):
@@ -1471,10 +1220,12 @@ class MailPulseDesktopWidget:
 
         for w in (row, dot, lbl):
             self._bind_drag(w, click_callback=lambda: self._toggle_expand(True))
+            w.bind("<Button-3>", lambda e: self._popup_context_menu(e.x_root, e.y_root))
 
         self._pill_row = row
         self._pill_dot = dot
         self._pill_label = lbl
+        self._pill_dnd_btn = dnd_pill_btn
         self._pill_profile_dots = profile_dots
         self._pill_close_btn = close_btn
         self._pill_sig = None
@@ -1508,23 +1259,33 @@ class MailPulseDesktopWidget:
             dot_color = COLOR_OK
             label_text = "All clear"
 
+        dnd_active = is_dnd_active(self.dnd_until_ms)
+        if not dnd_active and self.dnd_until_ms is not None:
+            self.dnd_until_ms = None
         dot_colors = tuple(
             COLOR_OFFLINE if p.get("status") == "offline" else (p.get("color") or BORDER_ACCENT)
             for p in profiles[:4]
         )
-        sig = (dot_color, label_text, dot_colors)
+        sig = (dot_color, label_text, dot_colors, dnd_active)
         if sig == self._pill_sig:
             return
         self._pill_sig = sig
 
         self._pill_dot.configure(fg=dot_color)
         self._pill_label.configure(text=label_text)
+        if self._pill_dnd_btn is not None:
+            _update_button(
+                self._pill_dnd_btn,
+                text="🔕" if dnd_active else "🔔",
+                fg="#fcd34d" if dnd_active else FG_MUTED,
+            )
 
         for i, md in enumerate(self._pill_profile_dots):
             if i < len(dot_colors):
                 md.configure(fg=dot_colors[i])
                 if md.winfo_manager() != "pack":
-                    md.pack(before=self._pill_close_btn, side="left", padx=(2, 0))
+                    before_w = self._pill_dnd_btn if self._pill_dnd_btn is not None else self._pill_close_btn
+                    md.pack(before=before_w, side="left", padx=(2, 0))
             elif md.winfo_manager() == "pack":
                 md.pack_forget()
 
@@ -1560,23 +1321,40 @@ class MailPulseDesktopWidget:
         title.pack(side="left")
 
         _make_button(
-            hdr, "×", self.quit_app, bg=BG_SURFACE, hover_bg=BG_BTN, fg=FG_MUTED, font=("Segoe UI", 10, "bold"), padx=6, pady=1
+            hdr, "×", self._on_close_requested, bg=BG_SURFACE, hover_bg=BG_BTN, fg=FG_MUTED, font=("Segoe UI", 10, "bold"), padx=6, pady=1
         ).pack(side="right")
         _make_button(
             hdr, "−", lambda: self._toggle_expand(False), bg=BG_SURFACE, hover_bg=BG_BTN, fg=FG_SECONDARY, font=("Segoe UI", 10, "bold"), padx=6, pady=1
         ).pack(side="right", padx=(0, 2))
         pin_fg = FG_TAG if self.pinned else FG_MUTED
         self._pin_btn = _make_button(
-            hdr, "Pin" if self.pinned else "Unpin", self._toggle_pin, bg=BG_SURFACE, hover_bg=BG_BTN, fg=pin_fg, font=("Segoe UI", 8, "bold"), padx=6, pady=2
+            hdr, "Pin" if self.pinned else "Unpin", self._toggle_pin, bg=BG_SURFACE, hover_bg=BG_BTN, fg=pin_fg, font=("Segoe UI", 8, "bold"), padx=5, pady=2
         )
-        self._pin_btn.pack(side="right", padx=(0, 3))
+        self._pin_btn.pack(side="right", padx=(0, 2))
         self._pin_sig = self.pinned
+        dnd_active = is_dnd_active(self.dnd_until_ms)
+        self._dnd_btn = _make_button(
+            hdr,
+            "DND" if dnd_active else "Mute",
+            lambda: None,
+            bg=BG_SURFACE,
+            hover_bg=BG_BTN,
+            fg="#fcd34d" if dnd_active else FG_MUTED,
+            font=("Segoe UI", 8, "bold"),
+            padx=5,
+            pady=2,
+        )
+        self._dnd_btn.bind("<Button-1>", self._popup_dnd_menu)
+        self._dnd_btn.pack(side="right", padx=(0, 2))
+        self._dnd_sig = dnd_active
         _make_button(
             hdr, "↻", lambda: (self._trigger_refresh(force=True), self._show_notice("Refreshing…")), bg=BG_SURFACE, hover_bg=BG_BTN, fg=FG_SECONDARY, font=("Segoe UI", 10, "bold"), padx=6, pady=1
         ).pack(side="right", padx=(0, 2))
 
         self._bind_drag(hdr)
         self._bind_drag(title)
+        hdr.bind("<Button-3>", lambda e: self._popup_context_menu(e.x_root, e.y_root))
+        title.bind("<Button-3>", lambda e: self._popup_context_menu(e.x_root, e.y_root))
 
         tk.Frame(self.shell, bg=BORDER_SUBTLE, height=1).pack(fill="x")
 
@@ -1608,6 +1386,47 @@ class MailPulseDesktopWidget:
             )
             btn.pack(side="left", expand=True, fill="x", padx=1)
             self._tab_buttons[tid] = btn
+
+        tk.Frame(self.shell, bg=BORDER_SUBTLE, height=1).pack(fill="x")
+
+        # Compact inline search row (Ctrl+F focuses, filters across all profiles)
+        search_row = tk.Frame(self.shell, bg=BG_BASE, padx=10, pady=5)
+        search_row.pack(fill="x")
+        search_entry = tk.Entry(
+            search_row,
+            textvariable=self.search_query_var,
+            bg=BG_CARD,
+            fg=FG_PRIMARY,
+            insertbackground=FG_PRIMARY,
+            relief="flat",
+            font=("Segoe UI", 8),
+            highlightthickness=1,
+            highlightbackground=BORDER_SUBTLE,
+            highlightcolor=BORDER_ACCENT,
+        )
+        search_entry.pack(side="left", fill="x", expand=True, ipady=2)
+        search_entry.bind("<Button-1>", lambda _e: (self.root.focus_force(), search_entry.focus_set()))
+        search_entry.bind("<KeyRelease>", lambda _e: self._render_main())
+
+        def clear_search() -> None:
+            self.search_query_var.set("")
+            self._render_main()
+
+        clear_btn = _make_button(
+            search_row,
+            "×",
+            clear_search,
+            bg=BG_BASE,
+            hover_bg=BG_BTN,
+            fg=FG_MUTED,
+            font=("Segoe UI", 9, "bold"),
+            padx=5,
+            pady=0,
+        )
+        clear_btn.pack(side="right", padx=(4, 0))
+        self._search_row = search_row
+        self._search_entry = search_entry
+        self._search_clear_btn = clear_btn
 
         tk.Frame(self.shell, bg=BORDER_SUBTLE, height=1).pack(fill="x")
 
@@ -1892,6 +1711,7 @@ class MailPulseDesktopWidget:
         profiles = state.get("profiles") or []
 
         self._update_pin_button()
+        self._update_dnd_button()
         self._update_profile_chips(profiles)
         self._update_tab_buttons(counts)
         self._update_offline_banner()
@@ -1929,9 +1749,12 @@ class MailPulseDesktopWidget:
             mode = "snoozed"
             total_count = len(raw_list)
 
-        filtered_items = filter_emails(raw_list, self.profile_filter)
+        search_query = self.search_query_var.get().strip()
+        effective_profile_filter = None if search_query else self.profile_filter
+        filtered_items = filter_emails(raw_list, effective_profile_filter, search_query=search_query)
+        self._current_visible_emails = list(filtered_items)
         is_offline = self.conn_status != "connected"
-        tab_ctx = (self.active_tab, self.profile_filter, is_offline)
+        tab_ctx = (self.active_tab, effective_profile_filter, is_offline, search_query.lower())
         switching_ctx = tab_ctx != self._last_tab_filter
         if switching_ctx:
             self._visible_limit = PAGE_SIZE
@@ -2125,189 +1948,14 @@ class MailPulseDesktopWidget:
             self._canvas.yview_moveto(saved_y)
 
     def _ensure_goals_skeleton(self, on_mousewheel: Callable[[tk.Event[Any]], None]) -> dict[str, Any]:
-        assert self._cards_frame is not None
-        if self._goals_widgets is not None:
-            return self._goals_widgets
-
-        self._clear_cards_container()
-        self._last_tab_filter = ("goals", self.profile_filter, self.conn_status != "connected")
-
-        # Scorecard card
-        sc_card = tk.Frame(
-            self._cards_frame,
-            bg=BG_CARD,
-            highlightthickness=1,
-            highlightbackground=BORDER_ACCENT,
-            padx=10,
-            pady=8,
-        )
-        sc_card.pack(fill="x", pady=(0, 8))
-        sc_label = tk.Label(
-            sc_card,
-            text="",
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 8, "bold"),
-            anchor="w",
-        )
-        sc_label.pack(fill="x")
-
-        sc_btns = tk.Frame(sc_card, bg=BG_CARD)
-        sc_btns.pack(fill="x", pady=(6, 0))
-        _make_button(
-            sc_btns,
-            "Send Recap to Teams",
-            lambda: self._run_async(lambda: self.client.send_goal_recap(), "goal_done", meta="Sent recap to Teams!"),
-            bg=BG_PRIMARY,
-            hover_bg=BG_PRIMARY_HOVER,
-        ).pack(side="left", padx=(0, 5))
-
-        carry_btn = _make_button(
-            sc_btns,
-            "",
-            lambda: self._run_async(lambda: self.client.carry_over_goals(), "goal_done", meta="Carried over yesterday’s goals"),
-        )
-
-        # Quick-add input row (persistent so typing/focus survives polls)
-        add_row = tk.Frame(self._cards_frame, bg=BG_BASE)
-        add_row.pack(fill="x", pady=(0, 8))
-
-        entry = tk.Entry(
-            add_row,
-            textvariable=self.goal_entry_var,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            insertbackground=FG_PRIMARY,
-            relief="flat",
-            font=("Segoe UI", 9),
-            highlightthickness=1,
-            highlightbackground=BORDER_SUBTLE,
-            highlightcolor=BORDER_ACCENT,
-        )
-        entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
-        entry.bind("<Button-1>", lambda _e: (self.root.focus_force(), entry.focus_set()))
-
-        def submit_goal() -> None:
-            text = self.goal_entry_var.get().strip()
-            if not text:
-                return
-            self.goal_entry_var.set("")
-            self._run_async(lambda t=text: self.client.add_goal(t), "goal_done", meta="Goal added!")
-
-        entry.bind("<Return>", lambda _e: submit_goal())
-        _make_button(add_row, "+ Add", submit_goal, bg=BG_PRIMARY, hover_bg=BG_PRIMARY_HOVER, pady=4).pack(side="right")
-
-        goals_list_frame = tk.Frame(self._cards_frame, bg=BG_BASE)
-        goals_list_frame.pack(fill="x")
-
-        for w in (sc_card, sc_label, sc_btns, add_row, goals_list_frame):
-            w.bind("<MouseWheel>", on_mousewheel)
-
-        self._goals_entry = entry
-        self._goals_widgets = {
-            "sc_label": sc_label,
-            "carry_btn": carry_btn,
-            "list_frame": goals_list_frame,
-        }
-        self._goals_sc_sig = None
-        self._goals_list_sig = None
-        return self._goals_widgets
+        return ensure_goals_skeleton(self, on_mousewheel)
 
     def _update_goals_tab(
         self,
         state: dict[str, Any],
         on_mousewheel: Callable[[tk.Event[Any]], None],
     ) -> None:
-        gw = self._ensure_goals_skeleton(on_mousewheel)
-        sc = state.get("goalScorecard") or {
-            "goalsDone": 0,
-            "goalsTotal": 0,
-            "goalsPending": 0,
-            "repliedToday": 0,
-            "pendingReplies": 0,
-            "yesterdayPendingCount": 0,
-        }
-        goals = state.get("goals") or []
-
-        yp = int(sc.get("yesterdayPendingCount") or 0)
-        sc_text = f"Today: {sc.get('goalsDone', 0)}/{sc.get('goalsTotal', 0)} goals · {sc.get('repliedToday', 0)} replied · {sc.get('pendingReplies', 0)} pending"
-        sc_sig = (sc_text, yp)
-        if sc_sig != self._goals_sc_sig:
-            self._goals_sc_sig = sc_sig
-            gw["sc_label"].configure(text=sc_text)
-            carry_btn: tk.Label = gw["carry_btn"]
-            if yp > 0:
-                _update_button(carry_btn, text=f"Carry over ({yp})")
-                if carry_btn.winfo_manager() != "pack":
-                    carry_btn.pack(side="left")
-            elif carry_btn.winfo_manager() == "pack":
-                carry_btn.pack_forget()
-
-        goals_sig = tuple(
-            (str(g.get("id") or ""), str(g.get("text") or ""), bool(g.get("done")), bool(g.get("linkedEmailId")))
-            for g in goals
-        )
-        if goals_sig == self._goals_list_sig:
-            return
-        self._goals_list_sig = goals_sig
-
-        list_frame: tk.Frame = gw["list_frame"]
-        for child in list_frame.winfo_children():
-            child.destroy()
-
-        if not goals:
-            empty = tk.Label(
-                list_frame,
-                text="No goals for today yet.\nAdd one above or click +Goal on any work email!",
-                bg=BG_BASE,
-                fg=FG_MUTED,
-                font=("Segoe UI", 8),
-                justify="center",
-                pady=26,
-            )
-            empty.pack(fill="x")
-            empty.bind("<MouseWheel>", on_mousewheel)
-            return
-
-        for g in goals:
-            gid = str(g.get("id") or "")
-            done = bool(g.get("done"))
-            row = tk.Frame(list_frame, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER_SUBTLE, padx=8, pady=6)
-            row.pack(fill="x", pady=(0, 6))
-            _make_button(
-                row,
-                "✓" if done else "○",
-                lambda i=gid: self._perform_goal_action(i, "toggle", "Updated goal"),
-                bg=BG_DONE if done else BG_BTN,
-                hover_bg=BG_DONE_HOVER if done else BG_BTN_HOVER,
-                padx=6,
-                pady=1,
-            ).pack(side="left", padx=(0, 7))
-
-            prefix = "✉ " if g.get("linkedEmailId") else ""
-            tk.Label(
-                row,
-                text=f"{prefix}{g.get('text') or ''}",
-                bg=BG_CARD,
-                fg=FG_MUTED if done else FG_PRIMARY,
-                font=("Segoe UI", 8, "overstrike" if done else "normal"),
-                wraplength=DRAWER_WIDTH - 132,
-                justify="left",
-                anchor="w",
-            ).pack(side="left", fill="x", expand=True)
-
-            _make_button(
-                row,
-                "×",
-                lambda i=gid: self._perform_goal_action(i, "delete", "Deleted goal"),
-                bg=BG_CARD,
-                hover_bg=BG_BTN,
-                fg=FG_MUTED,
-                padx=5,
-                pady=0,
-            ).pack(side="right")
-
-            row.bind("<MouseWheel>", on_mousewheel)
+        update_goals_tab(self, state, on_mousewheel)
 
     def _build_card(
         self,
@@ -2319,161 +1967,16 @@ class MailPulseDesktopWidget:
         struct_key: tuple[Any, ...] | None = None,
         pack_before: tk.Misc | None = None,
     ) -> None:
-        prio = str(email.get("priority") or "normal")
-        stripe_col = _priority_color(prio)
-
-        outer = tk.Frame(parent, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER_SUBTLE)
-        if pack_before is not None:
-            outer.pack(before=pack_before, fill="x", pady=(0, 8))
-        else:
-            outer.pack(fill="x", pady=(0, 8))
-
-        tk.Frame(outer, bg=stripe_col, width=4).pack(side="left", fill="y")
-
-        body = tk.Frame(outer, bg=BG_CARD, padx=9, pady=7)
-        body.pack(side="left", fill="both", expand=True)
-
-        # Top row: profile tag, priority, wait time
-        top = tk.Frame(body, bg=BG_CARD)
-        top.pack(fill="x")
-
-        pcolor = email.get("profileColor") or BORDER_ACCENT
-        ptag = tk.Frame(top, bg=BG_BTN, padx=6, pady=1)
-        ptag.pack(side="left")
-        tk.Label(ptag, text="●", bg=BG_BTN, fg=pcolor, font=("Segoe UI", 7)).pack(side="left", padx=(0, 3))
-        tk.Label(ptag, text=str(email.get("profileName") or "Outlook"), bg=BG_BTN, fg=FG_PRIMARY, font=("Segoe UI", 7, "bold")).pack(side="left")
-
-        prio_label = "PINNED" if email.get("boosted") else ("URGENT" if prio == "critical" else prio.upper())
-        tk.Label(top, text=prio_label, bg=BG_CARD, fg=stripe_col, font=("Segoe UI", 7, "bold")).pack(side="left", padx=(6, 0))
-
-        loop_badge = get_loop_badge_text(email)
-        if loop_badge:
-            tk.Label(top, text=loop_badge, bg="#334155", fg=FG_SECONDARY, font=("Segoe UI", 6, "bold"), padx=4, pady=0).pack(side="left", padx=(5, 0))
-
-        if right_txt is None:
-            right_txt = format_card_time(email, mode)
-        time_lbl = tk.Label(top, text=right_txt, bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 7))
-        time_lbl.pack(side="right")
-
-        # Sender, subject, summary
-        tk.Label(
-            body,
-            text=str(email.get("sender") or "Unknown sender"),
-            bg=BG_CARD,
-            fg=FG_SECONDARY,
-            font=("Segoe UI", 8, "bold"),
-            anchor="w",
-        ).pack(fill="x", pady=(4, 0))
-
-        tk.Label(
-            body,
-            text=str(email.get("subject") or "(No subject)"),
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 9, "bold"),
-            wraplength=DRAWER_WIDTH - 86,
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(1, 2))
-
-        summary = str(email.get("summary") or "").strip()
-        if summary:
-            tk.Label(
-                body,
-                text=summary,
-                bg=BG_CARD,
-                fg=FG_SECONDARY,
-                font=("Segoe UI", 8),
-                wraplength=DRAWER_WIDTH - 86,
-                justify="left",
-                anchor="w",
-            ).pack(fill="x", pady=(0, 3))
-
-        why_text = format_urgency_reason(email)
-        if mode != "filtered" and why_text:
-            why_fg = "#fca5a5" if prio == "critical" else ("#fcd34d" if prio == "high" else FG_SECONDARY)
-            why_prefix = "Why urgent: " if prio == "critical" else "Why: "
-            tk.Label(
-                body,
-                text=f"{why_prefix}{why_text}",
-                bg=BG_CARD,
-                fg=why_fg,
-                font=("Segoe UI", 7, "bold"),
-                wraplength=DRAWER_WIDTH - 86,
-                justify="left",
-                anchor="w",
-            ).pack(fill="x", pady=(0, 3))
-
-        # Tag row
-        action_tag = str(email.get("actionTag") or "").strip()
-        noise_reason = str(email.get("noiseReason") or "").strip()
-        src = str(email.get("summarySource") or "local")
-        if mode == "filtered" and noise_reason:
-            meta = tk.Frame(body, bg=BG_CARD)
-            meta.pack(fill="x", pady=(0, 4))
-            tk.Label(meta, text=noise_reason, bg="#334155", fg="#e2e8f0", font=("Segoe UI", 7, "bold"), padx=6, pady=1).pack(side="left", padx=(0, 5))
-            if src != "local":
-                tk.Label(meta, text=f"AI ({src})", bg=BG_CARD, fg="#6ee7b7", font=("Segoe UI", 7)).pack(side="left")
-        elif action_tag or src != "local":
-            meta = tk.Frame(body, bg=BG_CARD)
-            meta.pack(fill="x", pady=(0, 4))
-            if action_tag:
-                tk.Label(meta, text=action_tag, bg="#312e81", fg=FG_TAG, font=("Segoe UI", 7, "bold"), padx=6, pady=1).pack(side="left", padx=(0, 5))
-            if src != "local":
-                tk.Label(meta, text=f"AI ({src})", bg=BG_CARD, fg="#6ee7b7", font=("Segoe UI", 7)).pack(side="left")
-
-        # Action buttons
-        eid = str(email.get("id") or "")
-        btns = tk.Frame(body, bg=BG_CARD)
-        btns.pack(fill="x", pady=(2, 0))
-
-        _make_button(btns, "Open", lambda e=email: self._open_email(e), bg=BG_PRIMARY, hover_bg=BG_PRIMARY_HOVER).pack(side="left", padx=(0, 4))
-
-        if mode == "filtered":
-            _make_button(btns, "Keep", lambda i=eid: self._perform_action(i, "boost"), bg=BG_DONE, hover_bg=BG_DONE_HOVER).pack(side="left", padx=(0, 4))
-            _make_button(btns, "✕", lambda i=eid: self._perform_action(i, "dismiss"), padx=6).pack(side="left")
-        else:
-            if mode == "snoozed":
-                _make_button(btns, "Unsnooze", lambda i=eid: self._perform_action(i, "unsnooze")).pack(side="left", padx=(0, 4))
-            else:
-                _make_button(
-                    btns,
-                    "Snooze",
-                    lambda i=eid: (setattr(self, "open_snooze_id", None if self.open_snooze_id == i else i), self._render_main()),
-                ).pack(side="left", padx=(0, 4))
-
-            _make_button(btns, "Done ✓", lambda i=eid: self._perform_action(i, "done"), bg=BG_DONE, hover_bg=BG_DONE_HOVER).pack(side="left", padx=(0, 3))
-            _make_button(btns, "Mute", lambda i=eid: self._perform_action(i, "mute_sender"), padx=5).pack(side="left", padx=(0, 3))
-            goal_text = f"Reply: {email.get('sender') or 'Contact'} — {email.get('subject') or 'email'}"[:140]
-            _make_button(
-                btns,
-                "+Goal",
-                lambda gt=goal_text, i=eid: self._run_async(lambda: self.client.add_goal(gt, linked_email_id=i), "goal_done", meta="Added to today’s goals!"),
-                padx=5,
-            ).pack(side="left", padx=(0, 3))
-            _make_button(btns, "✕", lambda i=eid: self._perform_action(i, "dismiss"), padx=5).pack(side="left", padx=(0, 3))
-
-            if mode == "allUnread":
-                pin_action = "unboost" if email.get("boosted") else "boost"
-                pin_text = "Unpin" if email.get("boosted") else "Pin"
-                _make_button(btns, pin_text, lambda i=eid, a=pin_action: self._perform_action(i, a)).pack(side="left")
-
-        # Inline snooze presets
-        if self.open_snooze_id == eid:
-            srow = tk.Frame(body, bg=BG_CARD)
-            srow.pack(fill="x", pady=(5, 0))
-            _make_button(srow, "15m", lambda i=eid: self._perform_action(i, "snooze", minutes=15), padx=6).pack(side="left", padx=(0, 4))
-            _make_button(srow, "1h", lambda i=eid: self._perform_action(i, "snooze", minutes=60), padx=6).pack(side="left", padx=(0, 4))
-            _make_button(srow, "3h", lambda i=eid: self._perform_action(i, "snooze", minutes=180), padx=6).pack(side="left", padx=(0, 4))
-            _make_button(srow, "Tomorrow 9am", lambda i=eid: self._perform_action(i, "snooze", until=tomorrow_morning_ms()), padx=6).pack(side="left")
-
-        self._email_card_refs[eid] = {
-            "outer": outer,
-            "time_lbl": time_lbl,
-            "right_txt": right_txt,
-            "struct_key": struct_key,
-            "mode": mode,
-        }
+        build_email_card(
+            self,
+            parent,
+            email,
+            mode,
+            on_mousewheel,
+            right_txt=right_txt,
+            struct_key=struct_key,
+            pack_before=pack_before,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

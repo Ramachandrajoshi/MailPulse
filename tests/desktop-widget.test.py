@@ -603,6 +603,141 @@ class WidgetStabilityAndMonitorTest(unittest.TestCase):
         finally:
             app.quit_app()
 
+    def test_pending_actions_goal_mutations_and_version_lock(self) -> None:
+        root, app = self._make_app()
+        try:
+            st = _sample_state(version=5, needs_reply=1)
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st})
+            self.assertEqual(app.last_version, 5)
+            self.assertEqual(app._pending_actions, 0)
+
+            # _bump_last_version is monotonic and thread-safe
+            app._bump_last_version(3)
+            self.assertEqual(app.last_version, 5)
+            app._bump_last_version(8)
+            self.assertEqual(app.last_version, 8)
+
+            with mock.patch.object(app, "_run_async") as run_spy:
+                app._run_goal_mutation(lambda: {"ok": True}, "Added")
+                self.assertEqual(app._pending_actions, 1)
+                self.assertEqual(app._action_seq, 1)
+                self.assertEqual(run_spy.call_args.args[1], "goal_done")
+
+            # Drain goal_done with server payload decrements _pending_actions back to 0 cleanly
+            app.ui_queue.put(("goal_done", ({"ok": True, "data": {"version": 9, "goals": [], "scorecard": {"goalsDone": 0, "goalsTotal": 0, "goalsPending": 0}}}, "Added")))
+            # Simulate recap_done — must NOT touch _pending_actions
+            app.ui_queue.put(("recap_done", ({"ok": True}, "Sent recap")))
+            app._drain_queue()
+            self.assertEqual(app._pending_actions, 0)
+            self.assertEqual(app.last_version, 9)
+        finally:
+            app.quit_app()
+
+    def test_dnd_mode_and_toast_suppression(self) -> None:
+        base = datetime.datetime(2026, 12, 30, 14, 0, 0)
+        one_h = widget.compute_dnd_expiry("1h", now_dt=base)
+        self.assertIsNotNone(one_h)
+        self.assertTrue(widget.is_dnd_active(one_h, now_ms=base.timestamp() * 1000))
+        self.assertIn("DND", widget.format_dnd_status(one_h, now_ms=base.timestamp() * 1000))
+        tmr = widget.compute_dnd_expiry("tomorrow", now_dt=base)
+        tmr_dt = datetime.datetime.fromtimestamp(tmr / 1000.0)
+        self.assertEqual((tmr_dt.day, tmr_dt.hour, tmr_dt.minute), (31, 9, 0))
+        self.assertIsNone(widget.compute_dnd_expiry("off", now_dt=base))
+        self.assertFalse(widget.is_dnd_active(None))
+
+        root, app = self._make_app()
+        try:
+            st = _sample_state(version=1, needs_reply=1)
+            st["dueReminders"] = [dict(st["emails"][0], isNewArrival=True)]
+            app._set_dnd("1h")
+            with mock.patch.object(app, "_show_toast") as toast_spy:
+                app._maybe_show_toast(st)
+                self.assertEqual(toast_spy.call_count, 0)
+            app._set_dnd("off")
+            with mock.patch.object(app, "_show_toast") as toast_spy:
+                app._maybe_show_toast(st)
+                self.assertEqual(toast_spy.call_count, 1)
+        finally:
+            app.quit_app()
+
+    def test_position_clamping_and_ui_prefs_persistence(self) -> None:
+        # Disconnected monitor coordinate far right or far left clamps back onto primary work area
+        vbounds = (0, 0, 1920, 1080)
+        work = (0, 0, 1920, 1032)
+        x, y, _anchor = widget.clamp_saved_position_to_bounds(2800, 500, 200, 40, vbounds, work_area=work)
+        self.assertGreaterEqual(x, 0)
+        self.assertLessEqual(x + 200, 1920)
+        self.assertGreaterEqual(y, 0)
+        self.assertLessEqual(y + 40, 1032)
+
+        x2, y2, _ = widget.clamp_saved_position_to_bounds(-3000, 200, 200, 40, vbounds, work_area=work)
+        self.assertGreaterEqual(x2, 0)
+        self.assertLessEqual(x2 + 200, 1920)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs_path = Path(tmp) / "widget-ui.json"
+            future_dnd = widget.compute_dnd_expiry("1h")
+            widget.save_ui_prefs(
+                prefs_path,
+                {"x": 2800, "y": 500, "expanded": True, "pinned": False, "dndUntilMs": future_dnd},
+            )
+            root = tk.Tk()
+            root.withdraw()
+            client = widget.BridgeClient(Path(tmp) / "no-cfg.json")
+            app = widget.MailPulseDesktopWidget(root, client, smoke_test=False, start_poller=False, ui_prefs_path=prefs_path)
+            try:
+                self.assertTrue(app.expanded)
+                self.assertFalse(app.pinned)
+                self.assertTrue(widget.is_dnd_active(app.dnd_until_ms))
+                self.assertIsNotNone(app._last_geom)
+                # Ensure keyboard shortcuts work cleanly
+                app._on_ctrl_f_key()
+                app._on_escape_key()
+                self.assertFalse(app.expanded)
+                saved = widget.load_ui_prefs(prefs_path)
+                self.assertFalse(saved["expanded"])
+            finally:
+                app.quit_app()
+
+    def test_inline_search_and_draft_reply_client(self) -> None:
+        emails = [
+            {"id": "1", "profileId": "p1", "profileName": "Work", "sender": "Alice", "subject": "Budget approval", "summary": "Approve Q1"},
+            {"id": "2", "profileId": "p2", "profileName": "Client", "sender": "Bob", "subject": "Kubernetes rollout", "summary": "Cluster upgrade"},
+        ]
+        self.assertEqual([e["id"] for e in widget.filter_emails(emails, None, "kubernetes")], ["2"])
+        self.assertEqual([e["id"] for e in widget.filter_emails(emails, "p1", "cluster")], [])
+        self.assertEqual([e["id"] for e in widget.filter_emails(emails, None, "approve q1")], ["1"])
+
+        # BridgeClient draft_reply posts to /api/emails/:id/draft-reply on dedicated connection
+        seen = []
+        class DraftHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args) -> None:
+                return
+            def do_POST(self) -> None:
+                seen.append(self.path)
+                raw = json.dumps({"ok": True, "provider": "openai", "draft": "Hi Alice, approved!"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = HTTPServer(("127.0.0.1", 0), DraftHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = Path(tmp) / "config.json"
+                cfg.write_text(json.dumps({"host": "127.0.0.1", "port": srv.server_address[1], "token": "tok12345"}), encoding="utf-8")
+                c = widget.BridgeClient(cfg)
+                res = c.draft_reply("p1::e1")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["data"]["draft"], "Hi Alice, approved!")
+                self.assertEqual(seen, ["/api/emails/p1%3A%3Ae1/draft-reply"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

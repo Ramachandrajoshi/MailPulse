@@ -6,6 +6,11 @@ const COMMON_TLDS = new Set([
   'info', 'biz', 'me', 'dev', 'app', 'tech', 'online', 'site', 'store',
 ]);
 
+const TLD_BOUNDARY_RE = new RegExp(
+  `(\\.(?:${Array.from(COMMON_TLDS).join('|')}))([A-Z][a-zA-Z]*)`,
+  'g'
+);
+
 const GLUED_TLD_RE = /^(com|net|org|edu|gov|mil|io|co|in|uk|us|de|fr|eu|au|ca|jp|sg|ae|sa|ai|info|biz|me|dev|app|tech|cloud|microsoft)(view|account|manage|signout|signin|sign|profile|settings|open|close|menu|details|button|outlook|office|mail|more|switch|help|support|available|busy|away|offline|status|notifications?|preferences?|edit|add|home|click|here)\w*$/i;
 
 const GENERIC_LOCAL_TOKENS = new Set([
@@ -104,11 +109,8 @@ function sanitizeAccountEmail(raw) {
   let s = stripPuaGlyphs(raw).trim();
   if (!s) return '';
 
-  // Split camelCase boundary right after a TLD (e.g. "ram@company.comView" -> "ram@company.com View")
-  s = s.replace(
-    /(\.(?:com|net|org|edu|gov|mil|io|co|in|uk|us|de|fr|eu|au|ca|jp|sg|ae|sa|ai|info|biz|me|dev|app|tech|cloud))([A-Z][a-zA-Z]*)/g,
-    '$1 $2'
-  );
+  // Split camelCase boundary right after a TLD (e.g. "alex@company.comView" -> "alex@company.com View")
+  s = s.replace(TLD_BOUNDARY_RE, '$1 $2');
 
   // Pull the first email-like token
   const match = s.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i);
@@ -147,7 +149,7 @@ function sanitizeAccountEmail(raw) {
     return '';
   }
 
-  // Repair legacy duplicated-surname prefix corruption (e.g. "joshiramachandra.joshi@domain" -> "ramachandra.joshi@domain")
+  // Repair legacy duplicated-surname prefix corruption (e.g. "smithalex.smith@domain" -> "alex.smith@domain")
   const localParts = local.split('.');
   if (localParts.length === 2) {
     const [first, last] = localParts;
@@ -637,7 +639,7 @@ function parseSalutation(text) {
     if (delim === ',') {
       const afterComma = firstLine.slice(pos).trimStart();
       // Continue past comma if followed by another name/group item in a greeting list
-      // e.g. "Ram, Priya & Team," or "Ram, Priya, and Rajesh,"
+      // e.g. "Alex, Jordan & Team," or "Alex, Jordan, and Priya,"
       const nextWordMatch = afterComma.match(/^([A-Za-z][A-Za-z.'-]*)/);
       const nextWord = nextWordMatch ? nextWordMatch[1].toLowerCase().replace(/[.'-]/g, '') : '';
       const looksLikeListContinuation = Boolean(
@@ -716,7 +718,7 @@ function parseSalutation(text) {
     return { type: 'generic', names: [], hasGroup: false, raw: rawGreeting };
   }
 
-  // Split multi-recipient greetings: "Ram, Priya & Team", "Ram and Rajesh", "Dr. A / Mr. B"
+  // Split multi-recipient greetings: "Alex, Jordan & Team", "Alex and Jordan", "Dr. A / Mr. B"
   const rawParts = target
     .split(/\s*(?:,|&|;|\band\b|\bplus\b)\s*/i)
     .map((p) => p.trim())
@@ -764,7 +766,7 @@ function nameMatchesUser(salutationName, identity) {
   if (parts.length === 1) {
     const tok = parts[0];
     if (identity.nameTokens.has(tok)) return true;
-    // >=3 char prefix match of user's first name (e.g. "Ram" -> "Ramachandra")
+    // >=3 char prefix match of user's first name (e.g. "Alex" -> "Alexander")
     if (
       tok.length >= 3 &&
       identity.firstNameLower.length >= 3 &&
@@ -1114,6 +1116,8 @@ function analyzeInvolvement(email = {}, config = {}) {
 }
 
 module.exports = {
+  COMMON_TLDS,
+  GLUED_TLD_RE,
   stripPuaGlyphs,
   sanitizeAccountEmail,
   buildUserIdentity,

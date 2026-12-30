@@ -19,19 +19,23 @@ function pass(msg) {
   console.log(`[OK] ${msg}`);
 }
 
-function collectJsFiles(dir) {
+function collectFilesByExt(dir, ext) {
   const out = [];
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === 'data') continue;
+    if (entry.name === 'node_modules' || entry.name === 'data' || entry.name === '__pycache__') continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      out.push(...collectJsFiles(full));
-    } else if (entry.name.endsWith('.js')) {
+      out.push(...collectFilesByExt(full, ext));
+    } else if (entry.name.endsWith(ext)) {
       out.push(full);
     }
   }
   return out;
+}
+
+function collectJsFiles(dir) {
+  return collectFilesByExt(dir, '.js');
 }
 
 function checkPng(relPath) {
@@ -76,14 +80,15 @@ function checkManifest() {
     pass('manifest.json is valid MV3');
   }
 
-  for (const iconPath of Object.values(manifest.icons || {})) {
+  const iconPaths = new Set([
+    ...Object.values(manifest.icons || {}),
+    ...Object.values(manifest.action?.default_icon || {}),
+  ]);
+  for (const iconPath of iconPaths) {
     checkPng(iconPath);
   }
   if (manifest.action?.default_popup) {
     checkFile(manifest.action.default_popup);
-  }
-  for (const iconPath of Object.values(manifest.action?.default_icon || {})) {
-    checkPng(iconPath);
   }
   if (manifest.background?.service_worker) {
     checkFile(manifest.background.service_worker);
@@ -107,9 +112,32 @@ function checkSyntax() {
   }
 }
 
+function checkPythonSyntax() {
+  const pyFiles = ['desktop', 'scripts', 'tests']
+    .flatMap((d) => collectFilesByExt(path.join(ROOT, d), '.py'));
+  if (pyFiles.length === 0) return;
+
+  try {
+    execFileSync('python', ['--version'], { stdio: 'pipe' });
+  } catch {
+    console.warn('[WARN] Python not found on PATH; skipping Python syntax check.');
+    return;
+  }
+
+  for (const file of pyFiles) {
+    try {
+      execFileSync('python', ['-m', 'py_compile', file], { stdio: 'pipe' });
+      pass(`Python OK: ${path.relative(ROOT, file)}`);
+    } catch (err) {
+      fail(`Python syntax error in ${path.relative(ROOT, file)}:\n${err.stderr?.toString() || err.message}`);
+    }
+  }
+}
+
 function main() {
   checkManifest();
   checkSyntax();
+  checkPythonSyntax();
   if (errors > 0) {
     console.error(`\nVerification failed with ${errors} error(s).`);
     process.exit(1);

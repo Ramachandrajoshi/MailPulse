@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { createBridgeServer } = require('../bridge/server');
+const { atomicWriteJson, loadConfig } = require('../bridge/config');
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'mailpulse-server-test-'));
@@ -16,8 +17,11 @@ test('bridge server enforces auth, origin policy, sync, versioning, actions, foc
   const dir = makeTempDir();
   const teamsCalls = [];
   const mockFetch = async (url, opts) => {
-    teamsCalls.push({ url, body: JSON.parse(opts.body) });
-    return { ok: true, status: 202, async text() { return ''; } };
+    if (String(url).includes('logic.azure.com')) {
+      teamsCalls.push({ url, body: JSON.parse(opts.body) });
+      return { ok: true, status: 202, async text() { return ''; } };
+    }
+    return { ok: false, status: 503, async text() { return 'unused'; } };
   };
   const bridge = createBridgeServer({ dataDir: dir, host: '127.0.0.1', port: 0, fetchImpl: mockFetch });
   const { host, port, token } = await bridge.start();
@@ -399,6 +403,396 @@ test('bridge server enforces auth, origin policy, sync, versioning, actions, foc
     ]);
   } finally {
     await bridge.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('atomicWriteJson retries transient Windows locks and cleans tmp on failure; loadConfig backs up corrupt JSON without wiping on lock', () => {
+  const dir = makeTempDir();
+  try {
+    const target = path.join(dir, 'sample.json');
+    let attempts = 0;
+    const flakyFs = {
+      ...fs,
+      renameSync(src, dest) {
+        attempts += 1;
+        if (attempts < 3) {
+          const err = new Error('busy');
+          err.code = attempts === 1 ? 'EBUSY' : 'EPERM';
+          throw err;
+        }
+        return fs.renameSync(src, dest);
+      },
+    };
+    atomicWriteJson(target, { ok: true }, { fsImpl: flakyFs, retries: 5, retryDelayMs: 5 });
+    assert.equal(attempts, 3);
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { ok: true });
+
+    // Exhausted retries must clean up .tmp file and throw
+    const alwaysBusyFs = {
+      ...fs,
+      renameSync() {
+        const err = new Error('locked');
+        err.code = 'EACCES';
+        throw err;
+      },
+    };
+    assert.throws(() => atomicWriteJson(target, { bad: true }, { fsImpl: alwaysBusyFs, retries: 2, retryDelayMs: 5 }));
+    const leftovers = fs.readdirSync(dir).filter((f) => f.endsWith('.tmp'));
+    assert.equal(leftovers.length, 0);
+
+    // loadConfig on read lock error must NOT overwrite existing config.json
+    const cfgPath = path.join(dir, 'config.json');
+    const original = JSON.stringify({ token: 'keep-this-token-1234', vipSenders: ['vip@acme.com'] });
+    fs.writeFileSync(cfgPath, original, 'utf8');
+    const lockedReadFs = {
+      ...fs,
+      readFileSync() {
+        const err = new Error('locked');
+        err.code = 'EBUSY';
+        throw err;
+      },
+    };
+    const lockRes = loadConfig(dir, { fsImpl: lockedReadFs, retries: 2, retryDelayMs: 5 });
+    assert.ok(lockRes.error);
+    assert.equal(fs.readFileSync(cfgPath, 'utf8'), original);
+
+    // loadConfig on truly corrupt JSON backs up to config.json.corrupt.<ts>
+    fs.writeFileSync(cfgPath, '{corrupt json!!!', 'utf8');
+    const corruptRes = loadConfig(dir, { retries: 2, retryDelayMs: 5 });
+    assert.equal(corruptRes.recoveredFromCorrupt, true);
+    assert.ok(corruptRes.backupPath && fs.existsSync(corruptRes.backupPath));
+    assert.equal(fs.readFileSync(corruptRes.backupPath, 'utf8'), '{corrupt json!!!');
+    assert.ok(corruptRes.config.token.length >= 8);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('bounded LLM queue, Teams retry backoff, expanded triageSettingsChanged, malformed URI 400, and desktopWidgetActive ack guard', async () => {
+  const dir = makeTempDir();
+  let activeLlm = 0;
+  let maxObservedLlm = 0;
+  let llmCalls = 0;
+  let teamsAttempts = 0;
+  let shouldFailTeams = true;
+
+  const mockFetch = async (url) => {
+    if (String(url).includes('/api/chat')) {
+      llmCalls += 1;
+      activeLlm += 1;
+      maxObservedLlm = Math.max(maxObservedLlm, activeLlm);
+      await new Promise((r) => setTimeout(r, 40));
+      activeLlm -= 1;
+      return {
+        ok: true,
+        async json() {
+          return {
+            message: {
+              content: JSON.stringify({
+                summary: 'AI summary',
+                actionTag: 'Review',
+                needsReply: true,
+                importanceScore: 70,
+                shouldIgnore: false,
+                category: 'work_action',
+                reason: 'Work item',
+              }),
+            },
+          };
+        },
+      };
+    }
+    if (String(url).includes('logic.azure.com')) {
+      teamsAttempts += 1;
+      if (shouldFailTeams) {
+        return { ok: false, status: 500, async text() { return 'Server error'; } };
+      }
+      return { ok: true, status: 202, async text() { return ''; } };
+    }
+    return { ok: true, status: 200, async text() { return ''; } };
+  };
+
+  const bridge = createBridgeServer({
+    dataDir: dir,
+    host: '127.0.0.1',
+    port: 0,
+    fetchImpl: mockFetch,
+    maxLlmConcurrency: 2,
+    teamsMaxRetries: 2,
+    teamsRetryBaseMs: 5000,
+  });
+  const { host, port, token } = await bridge.start();
+  const base = `http://${host}:${port}`;
+  const headers = { 'Content-Type': 'application/json', 'X-MailPulse-Token': token };
+
+  try {
+    // 1. Malformed URI returns HTTP 400 instead of 500
+    const badEmailUri = await fetch(`${base}/api/emails/%E0%A4%A/action`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: 'done' }),
+    });
+    assert.equal(badEmailUri.status, 400);
+    const badGoalUri = await fetch(`${base}/api/goals/%E0%A4%A/action`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: 'toggle' }),
+    });
+    assert.equal(badGoalUri.status, 400);
+
+    // 2. Baseline sync + enable Ollama + Teams (failing webhook)
+    await fetch(`${base}/api/sync`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        profile: { profileId: 'p1', name: 'Work', color: '#6366f1' },
+        folder: 'Inbox',
+        watchingInbox: true,
+        messages: [],
+      }),
+    });
+    // Establish baseline for Inbox
+    await fetch(`${base}/api/sync`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        profile: { profileId: 'p1', name: 'Work', color: '#6366f1' },
+        folder: 'Inbox',
+        watchingInbox: true,
+        messages: [{
+          convId: 'base-0',
+          sender: 'Init',
+          senderEmail: 'init@client.com',
+          subject: 'Welcome note',
+          preview: 'Baseline message.',
+          timeText: '9:00 AM',
+          unread: false,
+        }],
+      }),
+    });
+    await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        summarizer: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', model: 'llama3.2', minScoreForLlm: 10 },
+        teams: { enabled: true, webhookUrl: 'https://prod.logic.azure.com/hook1', minPriority: 'needs_reply' },
+      }),
+    });
+
+    // 3. Sync 6 work emails -> bounded LLM queue never exceeds maxLlmConcurrency=2
+    const nowTimeText = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+    const messages = Array.from({ length: 6 }, (_, i) => ({
+      convId: `q-${i}`,
+      sender: `Client ${i}`,
+      senderEmail: `c${i}@client.com`,
+      subject: `Urgent architecture question ${i}?`,
+      preview: 'Could you please review this today?',
+      timeText: nowTimeText,
+      unread: true,
+    }));
+    await fetch(`${base}/api/sync`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        profile: { profileId: 'p1', name: 'Work', color: '#6366f1' },
+        folder: 'Inbox',
+        watchingInbox: true,
+        messages,
+      }),
+    });
+    // Wait for all 6 queued LLM requests (3 waves of 2 * 40ms)
+    await new Promise((r) => setTimeout(r, 350));
+    assert.equal(llmCalls, 6);
+    assert.ok(maxObservedLlm <= 2, `expected <= 2 concurrent LLM calls, got ${maxObservedLlm}`);
+
+    // Teams backoff prevented immediate retry storm on subsequent syncs
+    const attemptsAfterFirst = teamsAttempts;
+    assert.ok(attemptsAfterFirst >= 1);
+    await fetch(`${base}/api/sync`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        profile: { profileId: 'p1', name: 'Work', color: '#6366f1' },
+        folder: 'Inbox',
+        watchingInbox: true,
+        messages,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(teamsAttempts, attemptsAfterFirst, 'Teams retry backoff must suppress immediate retries');
+
+    // 4. Changing summarizer.model re-triggers LLM enrichment; updating webhookUrl clears backoff
+    const callsBeforeModelChange = llmCalls;
+    shouldFailTeams = false;
+    await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        summarizer: { model: 'llama3.3' },
+        teams: { webhookUrl: 'https://prod.logic.azure.com/hook2' },
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(llmCalls > callsBeforeModelChange, 'changing summarizer.model must re-trigger LLM enrichment');
+
+    // 5. Desktop widget heartbeat sets desktopWidgetActive=true & blocks Edge ack theft
+    const edge1State = await (await fetch(`${base}/api/state?sinceVersion=-1&profileId=edge-b`, {
+      headers: { ...headers, 'X-MailPulse-Client': 'edge' },
+    })).json();
+    assert.equal(edge1State.desktopWidgetActive, false);
+    assert.equal(edge1State.notificationOwnerProfileId, 'edge-b');
+
+    const edge2State = await (await fetch(`${base}/api/state?sinceVersion=-1&profileId=edge-a`, {
+      headers: { ...headers, 'X-MailPulse-Client': 'edge' },
+    })).json();
+    assert.equal(edge2State.notificationOwnerProfileId, 'edge-a', 'lexicographically smallest active Edge profile elected');
+
+    const widgetState = await (await fetch(`${base}/api/state?sinceVersion=-1`, {
+      headers: { ...headers, 'X-MailPulse-Client': 'desktop-widget' },
+    })).json();
+    assert.equal(widgetState.desktopWidgetActive, true);
+
+    const edgeAck = await (await fetch(`${base}/api/reminders/ack`, {
+      method: 'POST',
+      headers: { ...headers, 'X-MailPulse-Client': 'edge' },
+      body: JSON.stringify({ emailIds: ['p1::q-0'] }),
+    })).json();
+    assert.equal(edgeAck.skippedForDesktopWidget, true);
+    assert.equal(edgeAck.updated, 0);
+
+    const widgetAck = await (await fetch(`${base}/api/reminders/ack`, {
+      method: 'POST',
+      headers: { ...headers, 'X-MailPulse-Client': 'desktop-widget' },
+      body: JSON.stringify({ emailIds: ['p1::q-0'] }),
+    })).json();
+    assert.equal(widgetAck.updated, 1);
+
+    const edgeGoalAck = await (await fetch(`${base}/api/goals/ack`, {
+      method: 'POST',
+      headers: { ...headers, 'X-MailPulse-Client': 'edge' },
+      body: JSON.stringify({ kind: 'checkin' }),
+    })).json();
+    assert.equal(edgeGoalAck.skippedForDesktopWidget, true);
+  } finally {
+    await bridge.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('draft-reply endpoint, clearApiKey/clearWebhookUrl flags, and /api/shutdown', async () => {
+  const dir = makeTempDir();
+  let shutdownCalled = false;
+  const mockFetch = async (url) => {
+    if (String(url).includes('/chat/completions')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            choices: [{ message: { content: JSON.stringify({ reply: 'Hi there, thanks for the update — confirming receipt.' }) } }],
+          };
+        },
+      };
+    }
+    return { ok: true, status: 202, async text() { return ''; } };
+  };
+  const bridge = createBridgeServer({
+    dataDir: dir,
+    host: '127.0.0.1',
+    port: 0,
+    fetchImpl: mockFetch,
+    onShutdown: () => { shutdownCalled = true; },
+  });
+  const { host, port, token } = await bridge.start();
+  const base = `http://${host}:${port}`;
+  const headers = { 'Content-Type': 'application/json', 'X-MailPulse-Token': token };
+
+  try {
+    await fetch(`${base}/api/sync`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        profile: { profileId: 'p1', name: 'Work', color: '#6366f1' },
+        folder: 'Inbox',
+        watchingInbox: true,
+        messages: [{
+          convId: 'draft-1',
+          sender: 'Alex',
+          senderEmail: 'alex@client.com',
+          subject: 'Proposal feedback',
+          preview: 'Could you confirm receipt of the proposal?',
+          timeText: '10:00 AM',
+          unread: true,
+        }],
+      }),
+    });
+
+    // Local provider returns 400 with helpful error
+    const localDraft = await fetch(`${base}/api/emails/${encodeURIComponent('p1::draft-1')}/draft-reply`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(localDraft.status, 400);
+    const localBody = await localDraft.json();
+    assert.equal(localBody.ok, false);
+    assert.equal(localBody.provider, 'local');
+
+    // Missing email returns 404, malformed URI returns 400
+    const missingDraft = await fetch(`${base}/api/emails/missing/draft-reply`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(missingDraft.status, 404);
+    const badDraftUri = await fetch(`${base}/api/emails/%E0%A4%A/draft-reply`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(badDraftUri.status, 400);
+
+    // Configure OpenAI + Teams secrets
+    await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        summarizer: { provider: 'openai', apiKey: 'sk-abc-1234', model: 'gpt-4o-mini' },
+        teams: { enabled: true, webhookUrl: 'https://prod.logic.azure.com/hook' },
+      }),
+    });
+
+    const okDraft = await fetch(`${base}/api/emails/${encodeURIComponent('p1::draft-1')}/draft-reply`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(okDraft.status, 200);
+    const okDraftBody = await okDraft.json();
+    assert.equal(okDraftBody.ok, true);
+    assert.ok(okDraftBody.draft.includes('confirming receipt'));
+
+    // clearApiKey and clearWebhookUrl remove secrets cleanly
+    const cleared = await (await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        summarizer: { clearApiKey: true },
+        teams: { clearWebhookUrl: true },
+      }),
+    })).json();
+    assert.equal(cleared.settings.summarizer.hasApiKey, false);
+    assert.equal(cleared.settings.teams.hasWebhookUrl, false);
+
+    // /api/shutdown triggers clean close callback
+    const shutResp = await fetch(`${base}/api/shutdown`, { method: 'POST', headers });
+    assert.equal(shutResp.status, 200);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(shutdownCalled, true);
+  } finally {
+    if (!shutdownCalled) {
+      await bridge.close();
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -3,6 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  COMMON_TLDS,
+  GLUED_TLD_RE,
   stripPuaGlyphs,
   sanitizeAccountEmail,
   buildUserIdentity,
@@ -16,6 +18,7 @@ const {
   detectSelfSent,
   analyzeInvolvement,
 } = require('../bridge/addressing');
+const MailPulseParser = require('../extension/content/outlook-parser');
 
 const RAM_EMAIL = {
   accountName: 'Ramachandra Joshi',
@@ -459,4 +462,57 @@ test('repairs duplicated-surname emails, strips PUA glyphs, tracks userEmails, t
   assert.ok(prior.includes('migration cutover window'));
   assert.ok(prior.includes('lock down RDP'));
   assert.ok(prior.includes('server access plan'));
+});
+
+test('email sanitization logic stays in exact parity between bridge/addressing.js and extension/content/outlook-parser.js', () => {
+  assert.deepEqual(
+    Array.from(MailPulseParser.COMMON_TLDS).sort(),
+    Array.from(COMMON_TLDS).sort()
+  );
+  assert.equal(MailPulseParser.GLUED_TLD_RE.source, GLUED_TLD_RE.source);
+  assert.equal(MailPulseParser.GLUED_TLD_RE.flags, GLUED_TLD_RE.flags);
+
+  const samples = [
+    'alex@company.com',
+    'alex@company.comview',
+    'alex@company.comView Account',
+    'Account: Alex.Smith@Company.COMprofile',
+    '\uf61f smithalex.smith@company.example.com',
+    'user@example.inopen',
+    'user@example.co.uksettings',
+    'user@acme.community',
+    'user@corp.company',
+    'user@vendor.microsoftdetails',
+    'user@sub.domain.cloudsignout',
+    'user@team.iohelp',
+    'user@org.aiprofile',
+    'user@dev.appmore',
+    'user@site.techbutton',
+    'user@foo.online',
+    'user@foo.store',
+    '<alex.smith@example.com>',
+    '(alex@example.com);',
+    'bad..local@example.com',
+    '.leading@example.com',
+    'trailing.@example.com',
+    'bad@domain..com',
+    'foo@.com',
+    'foo@bar.c',
+    'not-an-email',
+    '',
+    null,
+    undefined,
+  ];
+  for (const s of samples) {
+    assert.equal(
+      MailPulseParser.sanitizeEmail(s),
+      sanitizeAccountEmail(s),
+      `sanitize mismatch for input: ${JSON.stringify(s)}`
+    );
+    assert.equal(
+      MailPulseParser.stripPuaGlyphs(s),
+      stripPuaGlyphs(s),
+      `stripPuaGlyphs mismatch for input: ${JSON.stringify(s)}`
+    );
+  }
 });

@@ -465,7 +465,7 @@ function analyzeEmailLocal(email, config = {}) {
     reasons.push(`Keywords: ${matchedKeywords.slice(0, 2).join(', ')}`);
   }
 
-  // Subtle boost for genuine Solution Architect / project work signals from non-noise senders
+  // Subtle boost for genuine project / work signals from non-noise senders
   const matchedWorkKw = WORK_SIGNAL_KEYWORDS.filter((kw) => matchesKeyword(combinedText, kw));
   if (!noise.isNoise && matchedWorkKw.length > 0) {
     score += matchedWorkKw.length >= 2 ? 12 : 8;
@@ -621,7 +621,7 @@ function buildLlmPrompt(email, localResult, config = {}) {
   const body = cleanWhitespace(latestText || email.preview).slice(0, 1400);
   const latestPreview = cleanWhitespace(email.preview).slice(0, 400);
   const roleContext = cleanWhitespace(config.userRoleContext) ||
-    'Solution Architect — prioritize real customer/client emails, presales/RFP/opportunity discussions, project or technical architecture queries, escalations, and direct official requests from colleagues.';
+    'Prioritize direct client or stakeholder emails, project deliverables, technical queries, escalations, approvals, and direct official requests from colleagues.';
   const cats = Array.isArray(email.categories) && email.categories.length > 0 ? email.categories.join(', ') : 'none';
   const toList = Array.isArray(email.toRecipients) && email.toRecipients.length > 0 ? email.toRecipients.slice(0, 8).join(', ') : 'unknown';
   const ccList = Array.isArray(email.ccRecipients) && email.ccRecipients.length > 0 ? email.ccRecipients.slice(0, 8).join(', ') : 'none';
@@ -645,9 +645,9 @@ function buildLlmPrompt(email, localResult, config = {}) {
     '- Mark "shouldIgnore": true and "category": "noise" (with "importanceScore" <= 15, "needsReply": false, "addressedToUser": false) for ANY promotion, ad, newsletter, PR/industry association blast, webinar invite, Microsoft Teams notification, SharePoint alert, automated meeting bot recap (Read AI, Otter, Fireflies), calendar reminder, or security/quarantine digest.',
     '- Mark "shouldIgnore": false, "category": "work_fyi", "addressedToUser": false, "needsReply": false, and "importanceScore" <= 40 when:',
     '  * The user is only in CC and NOT directly asked or @mentioned in the latest message.',
-    '  * The latest message explicitly greets/addresses someone else (e.g. "Dear Rajesh,", "Dear Ivana,") and does not ask THIS user to act.',
+    '  * The latest message explicitly greets/addresses someone else (e.g. "Dear Jordan,", "Dear Taylor,") and does not ask THIS user to act.',
     '  * The latest message is a group/broadcast greeting (e.g. "Dear all,", "Hi Team,") without directly asking THIS user.',
-    '  * The user is only mentioned in third-person narrative (e.g. "I spoke with Ram yesterday; Rajesh please quote").',
+    '  * The user is only mentioned in third-person narrative (e.g. "I spoke with Alex yesterday; Jordan please send the quote").',
     '  * The email says FYI / no action needed / keeping you in the loop.',
     '- Ignore quoted history and signatures when deciding whether a CC user is mentioned.',
     '- IMPORTANT: Direct replies where the user is 1st/primary in To OR previously participated in the conversation thread — even WITHOUT a greeting, name, or "?" — ARE "addressedToUser": true and should be scored >= 60 ("work_action" or important direct reply) when they communicate technical decisions, security/access changes, timelines, or follow-ups relevant to the user\'s work. Use "Prior thread context" strictly as background to understand what the latest reply is about.',
@@ -807,6 +807,167 @@ function mergeLlmOutput(parsed, localResult, provider, email = {}, config = {}) 
   };
 }
 
+async function callLlmRaw(prompt, config = {}, fetchImpl = globalThis.fetch, options = {}) {
+  const summarizer = config.summarizer || {};
+  const provider = summarizer.provider || 'local';
+  const timeoutMs = options.timeoutMs || 15000;
+  const systemPrompt = options.systemPrompt || 'Respond strictly with valid JSON.';
+  const temperature = Number.isFinite(options.temperature) ? options.temperature : 0.1;
+  const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined;
+
+  if (provider === 'ollama') {
+    const baseUrl = (summarizer.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+    const model = summarizer.model || 'llama3.2';
+    const resp = await fetchImpl(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        format: 'json',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: prompt },
+        ],
+      }),
+      signal,
+    });
+    if (!resp.ok) throw new Error(`Ollama HTTP ${resp.status}`);
+    const data = await resp.json();
+    return data?.message?.content || data?.response || '';
+  }
+
+  if (provider === 'gemini') {
+    const apiKey = summarizer.apiKey || '';
+    if (!apiKey) throw new Error('Gemini API key is not configured');
+    const model = summarizer.model || 'gemini-2.5-flash';
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const resp = await fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          temperature,
+        },
+      }),
+      signal,
+    });
+    if (!resp.ok) throw new Error(`Gemini HTTP ${resp.status}`);
+    const data = await resp.json();
+    return data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  }
+
+  if (provider === 'openai') {
+    const apiKey = summarizer.apiKey || '';
+    if (!apiKey) throw new Error('OpenAI API key is not configured');
+    const rawBase = (summarizer.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+    const baseUrl = rawBase.includes('11434') ? 'https://api.openai.com/v1' : rawBase;
+    const model = summarizer.model || 'gpt-4o-mini';
+    const resp = await fetchImpl(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: prompt },
+        ],
+      }),
+      signal,
+    });
+    if (!resp.ok) throw new Error(`OpenAI HTTP ${resp.status}`);
+    const data = await resp.json();
+    return data?.choices?.[0]?.message?.content || '';
+  }
+
+  throw new Error(`Unknown LLM provider: ${provider}`);
+}
+
+function buildDraftReplyPrompt(email, config = {}) {
+  const identity = buildUserIdentity(email, config);
+  const latestText = extractLatestMessageText(email.bodyExcerpt, email.preview, email.latestBodyExcerpt);
+  const priorThreadContext = extractPriorThreadContext(
+    email.bodyExcerpt,
+    latestText,
+    email.threadHistory,
+    email.threadContext
+  );
+  const roleContext = cleanWhitespace(config.userRoleContext) ||
+    'Professional knowledge worker replying concisely and clearly.';
+  const senderName = cleanWhitespace(email.sender || 'Sender');
+  const senderEmail = cleanWhitespace(email.senderEmail || '');
+  const subject = cleanWhitespace(email.subject || '(no subject)');
+  const userName = identity.accountName || identity.firstName || '';
+
+  return [
+    'Draft a concise, polite, ready-to-send email reply on behalf of the user.',
+    `User role & context: ${roleContext}`,
+    userName ? `User name for sign-off: ${userName}` : 'Do not invent a name for sign-off; end cleanly with "Best regards,".',
+    '',
+    'Guidelines:',
+    '- Address the sender directly and answer/acknowledge their specific question or action item.',
+    '- Keep it concise (typically 2-5 short sentences), professional, and concrete.',
+    '- Do not fabricate commitments, dates, pricing, or approvals not supported by the email; use brief [brackets] if a detail needs user confirmation.',
+    '- Return ONLY a valid JSON object with a single key: {"reply": "<email reply body>"}.',
+    '',
+    `From: ${senderName}${senderEmail ? ` <${senderEmail}>` : ''}`,
+    `Subject: ${subject}`,
+    `Latest message:\n${cleanWhitespace(latestText || email.preview || email.summary || '').slice(0, 1400)}`,
+    priorThreadContext ? `Prior thread context (background only):\n${priorThreadContext}` : '',
+  ].filter(Boolean).join('\n');
+}
+
+async function draftReplyWithLlm(email, config = {}, fetchImpl = globalThis.fetch, options = {}) {
+  const summarizer = config.summarizer || {};
+  const provider = summarizer.provider || 'local';
+  if (provider === 'local') {
+    return {
+      ok: false,
+      provider: 'local',
+      error: 'Configure an AI provider (Ollama, Gemini, or OpenAI) in MailPulse settings to draft replies.',
+    };
+  }
+  if (typeof fetchImpl !== 'function') {
+    return { ok: false, provider, error: 'fetch is unavailable' };
+  }
+
+  const prompt = buildDraftReplyPrompt(email, config);
+  try {
+    const rawText = await callLlmRaw(prompt, config, fetchImpl, {
+      timeoutMs: options.timeoutMs || 15000,
+      temperature: 0.3,
+      systemPrompt: 'Respond strictly with valid JSON containing a "reply" string.',
+    });
+    let draft = '';
+    try {
+      const parsed = parseJsonLoose(rawText);
+      if (typeof parsed?.reply === 'string') {
+        draft = parsed.reply.trim();
+      }
+    } catch {
+      draft = String(rawText || '').trim();
+    }
+    if (!draft) {
+      return { ok: false, provider, error: 'LLM returned an empty reply draft' };
+    }
+    return { ok: true, provider, draft };
+  } catch (err) {
+    return { ok: false, provider, error: err && err.message ? err.message : String(err) };
+  }
+}
+
 async function summarizeWithLlm(email, localResult, config = {}, fetchImpl = globalThis.fetch, options = {}) {
   const summarizer = config.summarizer || {};
   const provider = summarizer.provider || 'local';
@@ -826,84 +987,12 @@ async function summarizeWithLlm(email, localResult, config = {}, fetchImpl = glo
   }
 
   const prompt = buildLlmPrompt(email, localResult, config);
-  const timeoutMs = options.timeoutMs || 15000;
-  const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-    ? AbortSignal.timeout(timeoutMs)
-    : undefined;
-
   try {
-    let rawText = '';
-
-    if (provider === 'ollama') {
-      const baseUrl = (summarizer.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
-      const model = summarizer.model || 'llama3.2';
-      const resp = await fetchImpl(`${baseUrl}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model,
-          stream: false,
-          format: 'json',
-          messages: [
-            { role: 'system', content: 'Respond strictly with valid JSON.' },
-            { role: 'user', content: prompt },
-          ],
-        }),
-        signal,
-      });
-      if (!resp.ok) throw new Error(`Ollama HTTP ${resp.status}`);
-      const data = await resp.json();
-      rawText = data?.message?.content || data?.response || '';
-    } else if (provider === 'gemini') {
-      const apiKey = summarizer.apiKey || '';
-      if (!apiKey) throw new Error('Gemini API key is not configured');
-      const model = summarizer.model || 'gemini-2.0-flash';
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const resp = await fetchImpl(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.1,
-          },
-        }),
-        signal,
-      });
-      if (!resp.ok) throw new Error(`Gemini HTTP ${resp.status}`);
-      const data = await resp.json();
-      rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    } else if (provider === 'openai') {
-      const apiKey = summarizer.apiKey || '';
-      if (!apiKey) throw new Error('OpenAI API key is not configured');
-      const rawBase = (summarizer.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
-      const baseUrl = rawBase.includes('11434') ? 'https://api.openai.com/v1' : rawBase;
-      const model = summarizer.model || 'gpt-4o-mini';
-      const resp = await fetchImpl(`${baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          temperature: 0.1,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: 'Respond strictly with valid JSON.' },
-            { role: 'user', content: prompt },
-          ],
-        }),
-        signal,
-      });
-      if (!resp.ok) throw new Error(`OpenAI HTTP ${resp.status}`);
-      const data = await resp.json();
-      rawText = data?.choices?.[0]?.message?.content || '';
-    } else {
-      throw new Error(`Unknown LLM provider: ${provider}`);
-    }
-
+    const rawText = await callLlmRaw(prompt, config, fetchImpl, {
+      timeoutMs: options.timeoutMs || 15000,
+      temperature: 0.1,
+      systemPrompt: 'Respond strictly with valid JSON.',
+    });
     const parsed = parseJsonLoose(rawText);
     return mergeLlmOutput(parsed, localResult, provider, email, config);
   } catch (err) {
@@ -922,6 +1011,8 @@ module.exports = {
   buildUrgencyReason,
   analyzeEmailLocal,
   summarizeWithLlm,
+  buildDraftReplyPrompt,
+  draftReplyWithLlm,
   stripSubjectPrefixes,
   stripGreeting,
   truncateText,

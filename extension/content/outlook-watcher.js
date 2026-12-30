@@ -24,11 +24,65 @@
   const MAX_ROWS = 40;
 
   let observer = null;
+  let observedRoot = null;
   let periodicTimer = null;
   let debounceTimer = null;
   let stopped = false;
+  let deferredWhileComposing = false;
   let lastPayloadSig = '';
   let lastHeartbeatAt = 0;
+
+  function findObserveRoot() {
+    return (
+      document.querySelector('[role="main"]') ||
+      document.querySelector('#MainModule') ||
+      document.querySelector('[data-app-section="MailModule"]') ||
+      document.body
+    );
+  }
+
+  function isComposingReply() {
+    const active = document.activeElement;
+    if (!active) return false;
+    if (active.isContentEditable) return true;
+    const attr = typeof active.getAttribute === 'function'
+      ? String(active.getAttribute('contenteditable') || '').toLowerCase()
+      : '';
+    if (attr === 'true' || attr === '') {
+      if (typeof active.hasAttribute === 'function' && active.hasAttribute('contenteditable')) return true;
+    }
+    if (typeof active.closest === 'function' && active.closest('[contenteditable="true"]')) {
+      return true;
+    }
+    return false;
+  }
+
+  function attachObserver() {
+    if (!observer || !document.body) return;
+    const target = findObserveRoot();
+    if (!target) return;
+    if (observedRoot === target && observedRoot.isConnected !== false) return;
+    try {
+      observer.disconnect();
+    } catch {}
+    observer.observe(target, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-label', 'aria-selected', 'data-is-unread'],
+    });
+    observedRoot = target;
+  }
+
+  function onFocusOut() {
+    if (!deferredWhileComposing || stopped) return;
+    setTimeout(() => {
+      if (!stopped && deferredWhileComposing && !isComposingReply()) {
+        deferredWhileComposing = false;
+        scheduleDebouncedScan();
+      }
+    }, 50);
+  }
 
   function isContextInvalidated(err) {
     const msg = String(err?.message || err || '');
@@ -41,7 +95,9 @@
     if (observer) {
       try { observer.disconnect(); } catch {}
       observer = null;
+      observedRoot = null;
     }
+    try { document.removeEventListener('focusout', onFocusOut, true); } catch {}
     if (periodicTimer) {
       clearInterval(periodicTimer);
       periodicTimer = null;
@@ -101,6 +157,12 @@
 
   function scanAndSend(force = false) {
     if (stopped || !document.body) return;
+    attachObserver();
+    if (!force && isComposingReply()) {
+      deferredWhileComposing = true;
+      return;
+    }
+    deferredWhileComposing = false;
     const now = Date.now();
     const folderInfo = P.detectActiveFolder(document);
     const accountInfo = P.detectAccountInfo(document);
@@ -174,14 +236,14 @@
     setTimeout(() => scanAndSend(false), 6000);
 
     observer = new MutationObserver(() => {
+      if (isComposingReply()) {
+        deferredWhileComposing = true;
+        return;
+      }
       scheduleDebouncedScan();
     });
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['aria-label', 'aria-selected', 'data-is-unread'],
-    });
+    attachObserver();
+    document.addEventListener('focusout', onFocusOut, true);
 
     periodicTimer = setInterval(() => {
       scanAndSend(false);

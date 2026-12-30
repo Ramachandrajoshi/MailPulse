@@ -4,6 +4,8 @@
 (function () {
   const C = MailPulseConstants;
   let selectedColor = C.PROFILE_COLORS[0].hex;
+  let clearApiKeyRequested = false;
+  let clearWebhookRequested = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -83,7 +85,7 @@
       baseUrlField.style.display = 'none';
       apiKeyField.style.display = 'block';
       if (!modelInput.value || modelInput.value === 'llama3.2' || modelInput.value.startsWith('gpt')) {
-        modelInput.value = 'gemini-2.0-flash';
+        modelInput.value = 'gemini-2.5-flash';
       }
     } else if (provider === 'openai') {
       baseUrlField.style.display = 'block';
@@ -143,6 +145,7 @@
       ? `(saved: ${s.summarizer.apiKeyMasked})`
       : '(none saved)';
     $('llmApiKey').value = '';
+    clearApiKeyRequested = false;
 
     $('userRoleContext').value = s.userRoleContext || '';
     $('userAliases').value = (s.userAliases || []).join(', ');
@@ -165,6 +168,7 @@
       ? `(saved: ${s.teams.webhookUrlMasked})`
       : '(none saved)';
     $('teamsWebhookUrl').value = '';
+    clearWebhookRequested = false;
 
     $('goalsEnabled').checked = s.goals?.enabled !== false;
     $('goalsInterval').value = String(s.goals?.reminderIntervalMinutes ?? 120);
@@ -176,6 +180,28 @@
   }
 
   function buildAiPayload() {
+    const apiKeyVal = $('llmApiKey').value.trim();
+    const webhookVal = $('teamsWebhookUrl').value.trim();
+    const summarizer = {
+      provider: $('llmProvider').value,
+      baseUrl: $('llmBaseUrl').value.trim(),
+      model: $('llmModel').value.trim(),
+      apiKey: apiKeyVal,
+      minScoreForLlm: Number($('minScoreForLlm').value),
+    };
+    if (clearApiKeyRequested && !apiKeyVal) {
+      summarizer.clearApiKey = true;
+    }
+    const teams = {
+      enabled: $('teamsEnabled').checked,
+      webhookUrl: webhookVal,
+      minPriority: $('teamsMinPriority').value,
+      payloadFormat: $('teamsPayloadFormat').value,
+      repeatReminders: $('teamsRepeatReminders').checked,
+    };
+    if (clearWebhookRequested && !webhookVal) {
+      teams.clearWebhookUrl = true;
+    }
     return {
       userRoleContext: $('userRoleContext').value.trim(),
       userAliases: $('userAliases').value,
@@ -191,20 +217,8 @@
         critical: Number($('critInterval').value) || 15,
         high: Number($('highInterval').value) || 30,
       },
-      summarizer: {
-        provider: $('llmProvider').value,
-        baseUrl: $('llmBaseUrl').value.trim(),
-        model: $('llmModel').value.trim(),
-        apiKey: $('llmApiKey').value.trim(),
-        minScoreForLlm: Number($('minScoreForLlm').value),
-      },
-      teams: {
-        enabled: $('teamsEnabled').checked,
-        webhookUrl: $('teamsWebhookUrl').value.trim(),
-        minPriority: $('teamsMinPriority').value,
-        payloadFormat: $('teamsPayloadFormat').value,
-        repeatReminders: $('teamsRepeatReminders').checked,
-      },
+      summarizer,
+      teams,
       goals: {
         enabled: $('goalsEnabled').checked,
         reminderIntervalMinutes: Number($('goalsInterval').value) || 120,
@@ -235,6 +249,46 @@
     loadProfileTab();
 
     $('llmProvider').addEventListener('change', updateLlmVisibility);
+    $('llmApiKey').addEventListener('input', () => {
+      if ($('llmApiKey').value.trim()) clearApiKeyRequested = false;
+    });
+    $('teamsWebhookUrl').addEventListener('input', () => {
+      if ($('teamsWebhookUrl').value.trim()) clearWebhookRequested = false;
+    });
+
+    $('clearApiKeyBtn').addEventListener('click', async () => {
+      clearApiKeyRequested = true;
+      $('llmApiKey').value = '';
+      setMsg('aiMsg', 'Clearing saved API key…', 'info');
+      const res = await sendMsg({
+        type: C.MSG.SAVE_BRIDGE_SETTINGS,
+        settings: { summarizer: { clearApiKey: true } },
+      });
+      if (res.ok) {
+        clearApiKeyRequested = false;
+        $('apiKeyStatus').textContent = '(none saved)';
+        setMsg('aiMsg', 'Saved API key cleared.', 'ok');
+      } else {
+        setMsg('aiMsg', res.data?.error || res.error || 'Failed to clear API key', 'err');
+      }
+    });
+
+    $('clearWebhookBtn').addEventListener('click', async () => {
+      clearWebhookRequested = true;
+      $('teamsWebhookUrl').value = '';
+      setMsg('aiMsg', 'Clearing saved Teams webhook URL…', 'info');
+      const res = await sendMsg({
+        type: C.MSG.SAVE_BRIDGE_SETTINGS,
+        settings: { teams: { clearWebhookUrl: true } },
+      });
+      if (res.ok) {
+        clearWebhookRequested = false;
+        $('teamsUrlStatus').textContent = '(none saved)';
+        setMsg('aiMsg', 'Saved Teams webhook URL cleared.', 'ok');
+      } else {
+        setMsg('aiMsg', res.data?.error || res.error || 'Failed to clear Teams webhook URL', 'err');
+      }
+    });
 
     $('scanNowBtn').addEventListener('click', async () => {
       setMsg('profileMsg', 'Injecting watcher & scanning open Outlook tabs…', 'info');

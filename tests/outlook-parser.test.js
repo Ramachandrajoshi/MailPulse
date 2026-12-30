@@ -576,3 +576,48 @@ test('detectAccountInfo reads img[alt*="@"] and URL login_hint fallback', () => 
   };
   assert.equal(detectAccountInfo(urlDoc).accountEmail, 'ram@client.example.com');
 });
+
+test('hasBoldHeaderSpan caches fontWeight lookups by CSS class across rows and parseRow extracts senderEmail from visible token', () => {
+  const prevWindow = globalThis.window;
+  let styleCalls = 0;
+  globalThis.window = {
+    getComputedStyle(node) {
+      styleCalls += 1;
+      return { fontWeight: node.getAttribute('class') === 'sender-bold' ? '700' : '400' };
+    },
+  };
+  try {
+    const doc = makeDoc('Mail - Inbox - Outlook', [
+      el('div', { role: 'listbox', 'aria-label': 'Message list' }, [
+        el('div', { role: 'option', 'data-convid': 'c-bold-1' }, [
+          el('span', { class: 'sender-bold' }, ['alex@vendor.example.com']),
+          el('span', { class: 'subj' }, ['First email']),
+          el('span', {}, ['10:00 AM']),
+          el('span', {}, ['Quick question']),
+        ]),
+        el('div', { role: 'option', 'data-convid': 'c-bold-2' }, [
+          el('span', { class: 'sender-bold' }, ['Jordan Lee']),
+          el('span', { class: 'subj' }, ['Second email']),
+          el('span', {}, ['10:05 AM']),
+          el('span', {}, ['Another note']),
+        ]),
+        el('div', { role: 'option', 'data-convid': 'c-bold-3' }, [
+          el('span', { class: 'sender-bold' }, ['Sam Patel']),
+          el('span', { class: 'subj' }, ['Third email']),
+          el('span', {}, ['10:10 AM']),
+          el('span', {}, ['Following up']),
+        ]),
+      ]),
+    ]);
+
+    const msgs = extractMessagesFromDocument(doc);
+    assert.equal(msgs.length, 3);
+    assert.equal(msgs[0].unread, true);
+    assert.equal(msgs[1].unread, true);
+    assert.equal(msgs[2].unread, true);
+    assert.equal(styleCalls, 1, 'expected getComputedStyle to be cached by class name across all 3 rows');
+    assert.equal(msgs[0].senderEmail, 'alex@vendor.example.com');
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});

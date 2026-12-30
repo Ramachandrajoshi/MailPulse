@@ -7,11 +7,114 @@ const C = MailPulseConstants;
 const ALARM_NAME = 'mailpulse-poll';
 const POLL_THROTTLE_MS = 4000;
 const NOTIFY_COOLDOWN_MS = 10 * 60 * 1000; // avoid double-notifying same email inside 10 min
+const TARGET_TTL_MS = 24 * 60 * 60 * 1000; // keep notification click targets for 24h
+const MAX_NOTIFICATION_TARGETS = 200;
+const RECENT_TTL_MS = NOTIFY_COOLDOWN_MS;
+const MAX_RECENT_NOTIFICATIONS = 300;
+const sessionStore = typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session
+  ? chrome.storage.session
+  : null;
 
 let lastPollAt = 0;
 let pollInFlight = null;
-const notificationTargets = new Map(); // notificationId -> { profileId, emailId, convId }
+const notificationTargets = new Map(); // notificationId -> { profileId, emailId, convId, createdAt }
 const recentNotifications = new Map(); // emailId -> timestamp
+
+function pruneTimestampedMap(obj, ttlMs, maxEntries, getTs, now = Date.now()) {
+  const entries = Object.entries(obj && typeof obj === 'object' ? obj : {})
+    .filter(([, val]) => {
+      const ts = Number(getTs(val));
+      return Number.isFinite(ts) && ts > 0 && (now - ts) <= ttlMs;
+    })
+    .sort((a, b) => Number(getTs(b[1])) - Number(getTs(a[1])))
+    .slice(0, maxEntries);
+  return Object.fromEntries(entries);
+}
+
+async function loadNotificationSessionState(now = Date.now()) {
+  let storedTargets = {};
+  let storedRecent = {};
+  if (sessionStore) {
+    try {
+      const data = await sessionStore.get([
+        C.STORAGE_KEYS.NOTIFICATION_TARGETS,
+        C.STORAGE_KEYS.RECENT_NOTIFICATIONS,
+      ]);
+      if (data?.[C.STORAGE_KEYS.NOTIFICATION_TARGETS] && typeof data[C.STORAGE_KEYS.NOTIFICATION_TARGETS] === 'object') {
+        storedTargets = data[C.STORAGE_KEYS.NOTIFICATION_TARGETS];
+      }
+      if (data?.[C.STORAGE_KEYS.RECENT_NOTIFICATIONS] && typeof data[C.STORAGE_KEYS.RECENT_NOTIFICATIONS] === 'object') {
+        storedRecent = data[C.STORAGE_KEYS.RECENT_NOTIFICATIONS];
+      }
+    } catch {
+      // Fallback to in-memory maps
+    }
+  }
+  const mergedTargets = { ...storedTargets };
+  for (const [k, v] of notificationTargets.entries()) {
+    if (!mergedTargets[k] || (v?.createdAt || 0) >= (mergedTargets[k]?.createdAt || 0)) {
+      mergedTargets[k] = v;
+    }
+  }
+  const mergedRecent = { ...storedRecent };
+  for (const [k, v] of recentNotifications.entries()) {
+    if (!mergedRecent[k] || Number(v) >= Number(mergedRecent[k])) {
+      mergedRecent[k] = Number(v);
+    }
+  }
+  const targets = pruneTimestampedMap(mergedTargets, TARGET_TTL_MS, MAX_NOTIFICATION_TARGETS, (v) => v?.createdAt || 0, now);
+  const recent = pruneTimestampedMap(mergedRecent, RECENT_TTL_MS, MAX_RECENT_NOTIFICATIONS, (v) => v, now);
+  return { targets, recent };
+}
+
+async function saveNotificationSessionState(targets, recent, now = Date.now()) {
+  const prunedTargets = pruneTimestampedMap(targets, TARGET_TTL_MS, MAX_NOTIFICATION_TARGETS, (v) => v?.createdAt || 0, now);
+  const prunedRecent = pruneTimestampedMap(recent, RECENT_TTL_MS, MAX_RECENT_NOTIFICATIONS, (v) => v, now);
+
+  notificationTargets.clear();
+  for (const [k, v] of Object.entries(prunedTargets)) {
+    notificationTargets.set(k, v);
+  }
+  recentNotifications.clear();
+  for (const [k, v] of Object.entries(prunedRecent)) {
+    recentNotifications.set(k, v);
+  }
+
+  if (sessionStore) {
+    try {
+      await sessionStore.set({
+        [C.STORAGE_KEYS.NOTIFICATION_TARGETS]: prunedTargets,
+        [C.STORAGE_KEYS.RECENT_NOTIFICATIONS]: prunedRecent,
+      });
+    } catch {
+      // Best-effort persistence
+    }
+  }
+}
+
+async function recordNotificationTarget(nid, target) {
+  const now = Date.now();
+  const entry = {
+    profileId: target?.profileId || null,
+    emailId: target?.emailId || null,
+    convId: target?.convId || null,
+    createdAt: now,
+  };
+  notificationTargets.set(nid, entry);
+  const { targets, recent } = await loadNotificationSessionState(now);
+  targets[nid] = entry;
+  await saveNotificationSessionState(targets, recent, now);
+}
+
+async function consumeNotificationTarget(nid) {
+  const now = Date.now();
+  const { targets, recent } = await loadNotificationSessionState(now);
+  const found = targets[nid] || notificationTargets.get(nid) || null;
+  delete targets[nid];
+  notificationTargets.delete(nid);
+  await saveNotificationSessionState(targets, recent, now);
+  return found;
+}
 
 function randomColor() {
   const idx = Math.floor(Math.random() * C.PROFILE_COLORS.length);
@@ -28,6 +131,7 @@ function defaultLocalConfig() {
     bridgeUrl: C.DEFAULT_BRIDGE_URL,
     bridgeToken: '',
     desktopNotifications: true,
+    notifyWhenWidgetActive: false,
   };
 }
 
@@ -69,6 +173,9 @@ async function saveLocalConfig(patch) {
       ? patch.accountNameOverride.trim().slice(0, 80)
       : (current.accountNameOverride || ''),
     profileColor: /^#[0-9a-f]{6}$/i.test(patch.profileColor || '') ? patch.profileColor : current.profileColor,
+    notifyWhenWidgetActive: typeof patch.notifyWhenWidgetActive === 'boolean'
+      ? patch.notifyWhenWidgetActive
+      : Boolean(current.notifyWhenWidgetActive),
   };
   await chrome.storage.local.set({ [C.STORAGE_KEYS.LOCAL_CONFIG]: next });
   return next;
@@ -77,6 +184,7 @@ async function saveLocalConfig(patch) {
 async function bridgeFetch(localConfig, route, options = {}) {
   const baseUrl = normalizeBridgeUrl(localConfig.bridgeUrl);
   const headers = {
+    'X-MailPulse-Client': 'edge',
     ...(options.headers || {}),
   };
   if (options.body !== undefined) {
@@ -221,7 +329,7 @@ async function handleIncomingFocusRequest(focusRequest, localConfig) {
   }
   if (localConfig.desktopNotifications) {
     const nid = `mailpulse-focus-${Date.now()}`;
-    notificationTargets.set(nid, {
+    await recordNotificationTarget(nid, {
       profileId: localConfig.profileId,
       emailId: focusRequest.emailId || null,
       convId: focusRequest.convId || null,
@@ -236,20 +344,23 @@ async function handleIncomingFocusRequest(focusRequest, localConfig) {
   }
 }
 
-async function maybeFireDesktopNotifications(dueReminders, localConfig) {
+async function maybeFireDesktopNotifications(dueReminders, localConfig, options = {}) {
+  const shouldAck = options.shouldAck !== false;
   if (!localConfig.desktopNotifications || !Array.isArray(dueReminders) || dueReminders.length === 0) {
     return;
   }
   const now = Date.now();
+  const { targets, recent } = await loadNotificationSessionState(now);
   const ackIds = [];
   let createdCount = 0;
+  let sessionDirty = false;
 
   for (const email of dueReminders) {
     const isNewArrival = Boolean(email.isNewArrival);
     if (!isNewArrival && email.priority !== 'critical' && email.priority !== 'high' && !email.boosted) {
       continue;
     }
-    const lastLocal = recentNotifications.get(email.id) || 0;
+    const lastLocal = Number(recent[email.id] || 0);
     if (now - lastLocal < NOTIFY_COOLDOWN_MS && !email.isFirstReminder && !isNewArrival) {
       continue;
     }
@@ -259,12 +370,14 @@ async function maybeFireDesktopNotifications(dueReminders, localConfig) {
       continue;
     }
     const nid = `mailpulse-rem-${Date.now()}-${createdCount}`;
-    notificationTargets.set(nid, {
+    targets[nid] = {
       profileId: email.profileId,
       emailId: email.id,
       convId: email.convId,
-    });
-    recentNotifications.set(email.id, now);
+      createdAt: now,
+    };
+    recent[email.id] = now;
+    sessionDirty = true;
     ackIds.push(email.id);
     createdCount += 1;
 
@@ -295,7 +408,11 @@ async function maybeFireDesktopNotifications(dueReminders, localConfig) {
     });
   }
 
-  if (ackIds.length > 0) {
+  if (sessionDirty) {
+    await saveNotificationSessionState(targets, recent, now);
+  }
+
+  if (shouldAck && ackIds.length > 0) {
     try {
       await bridgeFetch(localConfig, '/api/reminders/ack', {
         method: 'POST',
@@ -305,6 +422,41 @@ async function maybeFireDesktopNotifications(dueReminders, localConfig) {
       // Best-effort ack
     }
   }
+}
+
+function sanitizeCachedNewArrivals(cachedState) {
+  if (!cachedState || typeof cachedState !== 'object') return null;
+  let dirty = false;
+  const next = { ...cachedState };
+
+  if (Array.isArray(next.newArrivals) && next.newArrivals.length > 0) {
+    next.newArrivals = [];
+    dirty = true;
+  }
+  if (Array.isArray(next.dueReminders) && next.dueReminders.length > 0) {
+    next.dueReminders = [];
+    dirty = true;
+  }
+  if (next.dueGoalReminder) {
+    next.dueGoalReminder = null;
+    dirty = true;
+  }
+  for (const key of ['emails', 'allUnread', 'snoozed', 'filtered']) {
+    if (!Array.isArray(next[key])) continue;
+    let listChanged = false;
+    const updatedList = next[key].map((e) => {
+      if (e && e.isNewArrival) {
+        listChanged = true;
+        return { ...e, isNewArrival: false };
+      }
+      return e;
+    });
+    if (listChanged) {
+      next[key] = updatedList;
+      dirty = true;
+    }
+  }
+  return dirty ? next : null;
 }
 
 async function pollBridgeState(options = {}) {
@@ -354,7 +506,11 @@ async function pollBridgeState(options = {}) {
       await setConnectionStatus('connected', 'Connected to local MailPulse bridge');
 
       if (res.data.unchanged) {
-        updateBadge(stored[C.STORAGE_KEYS.STATE], 'connected');
+        const sanitized = sanitizeCachedNewArrivals(stored[C.STORAGE_KEYS.STATE]);
+        if (sanitized) {
+          await chrome.storage.local.set({ [C.STORAGE_KEYS.STATE]: sanitized });
+        }
+        updateBadge(sanitized || stored[C.STORAGE_KEYS.STATE], 'connected');
         return { ok: true, unchanged: true, version: res.data.version };
       }
 
@@ -367,10 +523,21 @@ async function pollBridgeState(options = {}) {
       if (res.data.focusRequest) {
         await handleIncomingFocusRequest(res.data.focusRequest, localConfig);
       }
-      if (options.allowNotifications !== false && Array.isArray(res.data.dueReminders)) {
-        await maybeFireDesktopNotifications(res.data.dueReminders, localConfig);
+
+      const widgetActive = Boolean(res.data.desktopWidgetActive);
+      const isElectedProfile = !res.data.notificationOwnerProfileId ||
+        res.data.notificationOwnerProfileId === localConfig.profileId;
+      const shouldFireEdgeNotifs =
+        options.allowNotifications !== false &&
+        localConfig.desktopNotifications &&
+        isElectedProfile &&
+        (!widgetActive || Boolean(localConfig.notifyWhenWidgetActive));
+      const shouldAckFromEdge = !widgetActive && isElectedProfile;
+
+      if (shouldFireEdgeNotifs && Array.isArray(res.data.dueReminders)) {
+        await maybeFireDesktopNotifications(res.data.dueReminders, localConfig, { shouldAck: shouldAckFromEdge });
       }
-      if (options.allowNotifications !== false && res.data.dueGoalReminder && localConfig.desktopNotifications) {
+      if (shouldFireEdgeNotifs && res.data.dueGoalReminder) {
         const gr = res.data.dueGoalReminder;
         const sc = gr.scorecard || {};
         const nid = `mailpulse-goal-${gr.kind}-${gr.date}-${Date.now()}`;
@@ -381,10 +548,12 @@ async function pollBridgeState(options = {}) {
           message: `Goals: ${sc.goalsDone || 0}/${sc.goalsTotal || 0} achieved · Replies: ${sc.repliedToday || 0} done, ${sc.pendingReplies || 0} pending`,
           priority: 1,
         });
-        try {
-          await bridgeFetch(localConfig, '/api/goals/ack', { method: 'POST', body: { kind: gr.kind } });
-        } catch {
-          // Best-effort ack
+        if (shouldAckFromEdge) {
+          try {
+            await bridgeFetch(localConfig, '/api/goals/ack', { method: 'POST', body: { kind: gr.kind } });
+          } catch {
+            // Best-effort ack
+          }
         }
       }
 
@@ -545,8 +714,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.notifications.onClicked.addListener(async (notificationId) => {
-  const target = notificationTargets.get(notificationId);
-  notificationTargets.delete(notificationId);
+  const target = await consumeNotificationTarget(notificationId);
   chrome.notifications.clear(notificationId);
 
   const localConfig = await getLocalConfig();

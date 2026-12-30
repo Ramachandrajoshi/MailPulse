@@ -915,3 +915,68 @@ test('stale replied icon on conversation thread reopens on new unread reply, pre
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('rescoreAllActive is a no-op when nothing changed, replyArrivedRaw honors willUseLlm, and markReminded bumps version on isNewArrival clear', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
+    const config = {
+      ...createDefaultConfig(),
+      summarizer: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', model: 'llama3.2', minScoreForLlm: 10 },
+    };
+    const now = new Date(2026, 11, 30, 14, 0, 0, 0).getTime();
+
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      [{
+        convId: 'c1',
+        sender: 'Client',
+        senderEmail: 'client@acme.com',
+        subject: 'Architecture review',
+        preview: 'Please review the proposal today?',
+        timeText: '1:55 PM',
+        unread: true,
+      }],
+      config,
+      { now, folder: 'Inbox', onNeedsLlm: () => {} }
+    );
+
+    // First rescore at same timestamp with unchanged data should return false and not bump version
+    const vBefore = store.state.version;
+    const changed = store.rescoreAllActive(config, now);
+    assert.equal(changed, false);
+    assert.equal(store.state.version, vBefore);
+
+    // New reply arriving when LLM will run sets pendingLlmTriage and does NOT increment newArrivalCount
+    const replyRes = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      [{
+        convId: 'c1',
+        sender: 'Client',
+        senderEmail: 'client@acme.com',
+        subject: 'Architecture review',
+        preview: 'Urgent follow-up: can you confirm the deadline?',
+        timeText: '2:00 PM',
+        unread: true,
+      }],
+      config,
+      { now: now + 5000, folder: 'Inbox', onNeedsLlm: () => {} }
+    );
+    assert.equal(replyRes.newArrivalCount, 0);
+    assert.equal(store.state.emails['p1::c1'].isNewArrival, true);
+    assert.equal(store.state.emails['p1::c1'].pendingLlmTriage, true);
+
+    // markReminded clearing isNewArrival bumps version so clients drop stale isNewArrival
+    const vBeforeAck = store.state.version;
+    store.markReminded(['p1::c1'], now + 6000);
+    assert.equal(store.state.version, vBeforeAck + 1);
+    assert.equal(store.state.emails['p1::c1'].isNewArrival, false);
+
+    // Subsequent markReminded when isNewArrival is already false does NOT bump version
+    const vAfterAck = store.state.version;
+    store.markReminded(['p1::c1'], now + 7000);
+    assert.equal(store.state.version, vAfterAck);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

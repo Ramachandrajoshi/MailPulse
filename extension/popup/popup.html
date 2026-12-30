@@ -120,7 +120,10 @@
 
         <div class="field" id="apiKeyField">
           <label for="llmApiKey">API Key <span id="apiKeyStatus" class="muted"></span></label>
-          <input id="llmApiKey" type="password" placeholder="Leave blank to keep existing key" autocomplete="off" />
+          <div class="input-row">
+            <input id="llmApiKey" type="password" placeholder="Leave blank to keep existing key" autocomplete="off" />
+            <button id="clearApiKeyBtn" class="btn secondary compact" type="button">Clear</button>
+          </div>
         </div>
 
         <div class="field">
@@ -133,12 +136,12 @@
 
       <div class="field">
         <label for="userRoleContext">Your Role &amp; Focus (guides AI triage)</label>
-        <textarea id="userRoleContext" rows="3" placeholder="e.g. Solution Architect — prioritize real customers, RFP/project queries, and official requests."></textarea>
+        <textarea id="userRoleContext" rows="3" placeholder="e.g. Prioritize direct client emails, project queries, approvals, and official requests from colleagues."></textarea>
       </div>
 
       <div class="field">
         <label for="userAliases">Your Names / Nicknames (comma separated)</label>
-        <input id="userAliases" type="text" placeholder="e.g. Ram, Ramachandra, RJ" />
+        <input id="userAliases" type="text" placeholder="e.g. Alex, Alexander, AJ" />
       </div>
 
       <div class="field">
@@ -201,7 +204,10 @@
 
       <div class="field">
         <label for="teamsWebhookUrl">Teams Workflow Webhook URL <span id="teamsUrlStatus" class="muted"></span></label>
-        <input id="teamsWebhookUrl" type="password" placeholder="Leave blank to keep saved URL" autocomplete="off" />
+        <div class="input-row">
+          <input id="teamsWebhookUrl" type="password" placeholder="Leave blank to keep saved URL" autocomplete="off" />
+          <button id="clearWebhookBtn" class="btn secondary compact" type="button">Clear</button>
+        </div>
       </div>
 
       <div class="two-col">

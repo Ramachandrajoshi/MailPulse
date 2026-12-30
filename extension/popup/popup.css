@@ -224,6 +224,17 @@ textarea { resize: vertical; }
   margin-top: 8px;
 }
 
+.input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.input-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .btn {
   flex: 1;
   border: none;
@@ -232,6 +243,11 @@ textarea { resize: vertical; }
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.btn.compact {
+  flex: 0 0 auto;
+  padding: 7px 10px;
 }
 
 .btn.primary {

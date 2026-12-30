@@ -65,6 +65,8 @@
       CONNECTION: 'mailpulseConnection',
       OUTLOOK_STATUS: 'mailpulseOutlookStatus',
       LAST_SYNC_VERSION: 'mailpulseLastVersion',
+      NOTIFICATION_TARGETS: 'mailpulseNotifTargets',
+      RECENT_NOTIFICATIONS: 'mailpulseRecentNotifs',
     },
   };
 

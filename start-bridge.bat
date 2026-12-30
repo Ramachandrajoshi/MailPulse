@@ -12,12 +12,13 @@ if errorlevel 1 (
 )
 
 if /I not "%~1"=="--bridge-only" (
-  where pythonw >nul 2>&1
-  if not errorlevel 1 (
+  set "PYTHONW="
+  for /f "usebackq delims=" %%I in (`python -c "import sys, pathlib; p=pathlib.Path(sys.executable); pw=p.with_name('pythonw.exe'); print(pw if pw.exists() else p)" 2^>nul`) do set "PYTHONW=%%I"
+  if defined PYTHONW (
     echo [MailPulse] Launching Windows desktop corner widget...
-    start "" pythonw "%~dp0desktop\widget.py"
+    start "" "%PYTHONW%" "%~dp0desktop\widget.py"
   ) else (
-    echo [MailPulse] Note: pythonw not found; skipping desktop widget auto-launch.
+    echo [MailPulse] Note: Python 3 not found; skipping desktop widget auto-launch.
   )
 )
 

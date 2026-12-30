@@ -152,6 +152,391 @@ function projectEmailForSnapshot(e) {
   };
 }
 
+function matchExistingEmail(raw, existing, nextProfile, { dateOrder, maxEmailAgeHours, ignoreReadEmails, now, rowIdx }) {
+  const convId = String(raw.convId || '').trim();
+  const profileId = nextProfile.profileId;
+  const id = `${profileId}::${convId}`;
+  const rawPreview = String(raw.preview || '').trim().slice(0, 400);
+  const previewChangedEarly = Boolean(existing && existing.preview !== rawPreview);
+  const rawBody = String(raw.bodyExcerpt || '').trim().slice(0, 1500);
+  const bodyExcerpt = rawBody || (previewChangedEarly ? '' : String(existing?.bodyExcerpt || '').trim().slice(0, 1500));
+  const rawLatest = String(raw.latestBodyExcerpt || '').trim().slice(0, 1500);
+  const latestBodyExcerpt = rawLatest || (previewChangedEarly ? '' : String(existing?.latestBodyExcerpt || '').trim().slice(0, 1500));
+  const rawThreadContext = String(raw.threadContext || '').trim().slice(0, 600);
+  const threadContext = rawThreadContext || String(existing?.threadContext || '').trim().slice(0, 600);
+  const rawTo = normalizeRecipients(raw.toRecipients);
+  const rawCc = normalizeRecipients(raw.ccRecipients);
+  const toRecipients = rawTo.length > 0 ? rawTo : normalizeRecipients(existing?.toRecipients);
+  const ccRecipients = rawCc.length > 0 ? rawCc : normalizeRecipients(existing?.ccRecipients);
+  const rawRole = String(raw.recipientRole || '').toLowerCase().trim();
+  const existingRole = String(existing?.recipientRole || '').toLowerCase().trim();
+  const hasFreshRpRecipients = rawTo.length > 0 || rawCc.length > 0;
+  let recipientRole = 'unknown';
+  if (rawRole === 'to' || rawRole === 'cc' || rawRole === 'bcc') {
+    recipientRole = (!hasFreshRpRecipients && rawRole === 'cc' && existingRole === 'to') ? 'to' : rawRole;
+  } else if (existingRole === 'to' || existingRole === 'cc' || existingRole === 'bcc' || existingRole === 'dl') {
+    recipientRole = existingRole;
+  }
+  const timeText = String(raw.timeText || existing?.timeText || '').trim().slice(0, 48);
+  const timeTitle = String(raw.timeTitle || existing?.timeTitle || '').trim().slice(0, 80);
+
+  const normalized = {
+    sender: String(raw.sender || existing?.sender || 'Unknown sender').trim().slice(0, 120),
+    senderEmail: sanitizeAccountEmail(raw.senderEmail || '') || String(raw.senderEmail || existing?.senderEmail || '').trim().toLowerCase().slice(0, 160),
+    subject: String(raw.subject || existing?.subject || '(No subject)').trim().slice(0, 240),
+    preview: rawPreview,
+    bodyExcerpt,
+    latestBodyExcerpt,
+    threadContext,
+    toRecipients,
+    ccRecipients,
+    recipientRole,
+    timeText,
+    timeTitle,
+    categories: Array.isArray(raw.categories)
+      ? raw.categories.map((c) => String(c || '').trim()).filter(Boolean).slice(0, 8)
+      : (Array.isArray(existing?.categories) ? existing.categories : []),
+    unread: Boolean(raw.unread),
+    flagged: Boolean(raw.flagged),
+    highImportance: Boolean(raw.highImportance),
+    mentioned: Boolean(raw.mentioned),
+    hasAttachments: Boolean(raw.hasAttachments),
+    replied: Boolean(raw.replied),
+    userParticipatedInThread: Boolean(existing?.userParticipatedInThread || raw.userParticipatedInThread),
+  };
+
+  const parsedTime = parseReceivedTime(normalized.timeText, now, {
+    timeTitle: normalized.timeTitle,
+    dateOrder,
+  });
+
+  let receivedAt = parsedTime.receivedAt;
+  let hasExactTime = parsedTime.hasExactTime;
+
+  // Preserve previously captured timestamp when Outlook reformats timeText (e.g. "3:01 PM" -> "Tue 3:01 PM" or "Wed 12/30")
+  if (existing && existing.preview === normalized.preview && existing.subject === normalized.subject && Number.isFinite(existing.receivedAt)) {
+    if (
+      !Number.isFinite(receivedAt) ||
+      (existing.hasExactTime && !hasExactTime) ||
+      Math.abs(receivedAt - existing.receivedAt) <= 12 * 3600000
+    ) {
+      receivedAt = existing.receivedAt;
+      hasExactTime = Boolean(existing.hasExactTime);
+    }
+  }
+
+  const receivedDisplay = Number.isFinite(receivedAt)
+    ? formatReceivedDisplay(receivedAt, normalized.timeText, now, hasExactTime)
+    : (parsedTime.receivedDisplay || normalized.timeText);
+
+  const contentFingerprint = computeContentFingerprint(normalized);
+  const threadFingerprint = computeThreadFingerprint(normalized);
+  const isTooOld = isEmailTooOld(
+    { receivedAt, firstSeenAt: existing?.firstSeenAt || now },
+    maxEmailAgeHours,
+    now
+  );
+  const ignoreRead = ignoreReadEmails && !normalized.unread && !existing?.boosted;
+  const isFreshArrival = Number.isFinite(receivedAt)
+    ? (now - receivedAt <= NEW_ARRIVAL_MAX_AGE_MS)
+    : (rowIdx < 3);
+
+  return {
+    id,
+    convId,
+    normalized,
+    receivedAt,
+    hasExactTime,
+    receivedDisplay,
+    contentFingerprint,
+    threadFingerprint,
+    isTooOld,
+    ignoreRead,
+    isFreshArrival,
+  };
+}
+
+function mergeReplyState(
+  existing,
+  normalized,
+  {
+    convId,
+    nextProfile,
+    config,
+    receivedAt,
+    threadFingerprint,
+    isTooOld,
+    ignoreRead,
+    isFreshArrival,
+    hadBaselineSync,
+    hadFolderBaseline,
+    rpConfirmedLatestReplyConvId,
+    rpConfirmedLatestReplySubject,
+    onNeedsLlm,
+    now,
+    onAutoCompleteGoals,
+  }
+) {
+  let changed = false;
+  let newArrivalDelta = 0;
+
+  const bodyExpanded = normalized.bodyExcerpt.length > (existing.bodyExcerpt || '').length + 20;
+  const addressingChanged =
+    existing.recipientRole !== normalized.recipientRole ||
+    (existing.latestBodyExcerpt || '') !== normalized.latestBodyExcerpt ||
+    (existing.threadContext || '') !== normalized.threadContext ||
+    Boolean(existing.userParticipatedInThread) !== Boolean(normalized.userParticipatedInThread) ||
+    !sameStringArray(existing.toRecipients, normalized.toRecipients) ||
+    !sameStringArray(existing.ccRecipients, normalized.ccRecipients);
+  const previewChanged = existing.preview !== normalized.preview;
+  const timeJumpedForward = Number.isFinite(receivedAt) && Number.isFinite(existing.receivedAt) && (receivedAt - existing.receivedAt > 2 * 60000);
+  const threadChanged = previewChanged || timeJumpedForward;
+  const newTurnAfterReply = Boolean(existing.repliedThreadFingerprint && existing.repliedThreadFingerprint !== threadFingerprint);
+
+  const rpConfirmedLatestUserReply = Boolean(
+    (rpConfirmedLatestReplyConvId && rpConfirmedLatestReplyConvId === convId) ||
+    (!rpConfirmedLatestReplyConvId && rpConfirmedLatestReplySubject && rpConfirmedLatestReplySubject === normalized.subject.toLowerCase())
+  );
+
+  // Stale conversation-level replied icon recovery:
+  // Outlook keeps the "replied" icon on a conversation row even after a new unread reply arrives!
+  const isNewUnreadTurn = Boolean(normalized.unread && (threadChanged || newTurnAfterReply));
+  let clearedStaleReplied = false;
+  if (isNewUnreadTurn) {
+    if (existing.replied || normalized.replied || existing.resolvedBy === 'replied') {
+      existing.userParticipatedInThread = true;
+      normalized.userParticipatedInThread = true;
+    }
+    if (normalized.replied && !rpConfirmedLatestUserReply) {
+      normalized.replied = false;
+      existing.staleRepliedFingerprint = threadFingerprint;
+      clearedStaleReplied = true;
+    }
+    if (previewChanged) {
+      existing.threadHistory = pushThreadHistory(existing.threadHistory, {
+        sender: existing.sender,
+        preview: existing.preview,
+        summary: existing.summary,
+        timeText: existing.timeText,
+        at: existing.receivedAt || existing.lastUpdatedAt,
+      });
+    }
+  } else if (
+    normalized.replied &&
+    existing.staleRepliedFingerprint === threadFingerprint &&
+    !rpConfirmedLatestUserReply
+  ) {
+    normalized.replied = false;
+  } else if (normalized.replied && (!existing.replied || rpConfirmedLatestUserReply)) {
+    existing.repliedThreadFingerprint = threadFingerprint;
+    existing.userParticipatedInThread = true;
+    normalized.userParticipatedInThread = true;
+    existing.staleRepliedFingerprint = '';
+  }
+
+  const flagsChanged =
+    existing.unread !== normalized.unread ||
+    existing.flagged !== normalized.flagged ||
+    existing.highImportance !== normalized.highImportance ||
+    existing.mentioned !== normalized.mentioned ||
+    existing.replied !== normalized.replied ||
+    existing.hasAttachments !== normalized.hasAttachments;
+
+  let reopened = false;
+  if (
+    (existing.status === 'done' || existing.status === 'dismissed') &&
+    normalized.unread &&
+    !normalized.replied &&
+    !isTooOld &&
+    (threadChanged || newTurnAfterReply || (!existing.unread && existing.resolvedBy !== 'replied'))
+  ) {
+    existing.status = 'active';
+    existing.snoozedUntil = null;
+    existing.lastRemindedAt = null;
+    existing.teamsNotifiedAt = null;
+    existing.firstSeenAt = now;
+    reopened = true;
+    changed = true;
+  }
+
+  const replyArrivedRaw = Boolean(
+    hadBaselineSync &&
+    hadFolderBaseline &&
+    normalized.unread &&
+    !normalized.replied &&
+    !isTooOld &&
+    (threadChanged || newTurnAfterReply) &&
+    isFreshArrival
+  );
+  if (replyArrivedRaw) {
+    const replyLocal = analyzeEmailLocal({
+      ...existing,
+      ...normalized,
+      accountEmail: nextProfile.accountEmail,
+      accountName: nextProfile.accountName,
+      threadHistory: existing.threadHistory || [],
+    }, config);
+    const isPassiveReply = Boolean(replyLocal.isPassiveLoop && !normalized.flagged && !existing.boosted);
+    const skipLlmForPassiveReply = Boolean(isPassiveReply && replyLocal.mentionStrength !== 'weak');
+    const willUseLlm = Boolean(
+      !isTooOld &&
+      !ignoreRead &&
+      !replyLocal.isNoise &&
+      !skipLlmForPassiveReply &&
+      onNeedsLlm &&
+      config.summarizer?.provider &&
+      config.summarizer.provider !== 'local' &&
+      replyLocal.importanceScore >= (config.summarizer.minScoreForLlm ?? 30)
+    );
+    if (!isPassiveReply && !replyLocal.isNoise && (!replyLocal.isAutomated || normalized.flagged || existing.boosted)) {
+      existing.isNewArrival = true;
+      existing.newArrivalAcked = false;
+      existing.pendingLlmTriage = Boolean(willUseLlm);
+      existing.lastRemindedAt = null;
+      existing.teamsNotifiedAt = null;
+      existing.firstSeenAt = now;
+      if (!willUseLlm) newArrivalDelta = 1;
+      changed = true;
+    } else {
+      existing.isNewArrival = false;
+      existing.newArrivalAcked = true;
+      existing.pendingLlmTriage = false;
+      changed = true;
+    }
+  }
+
+  if (existing.unread && !normalized.unread) {
+    if (existing.isNewArrival || existing.pendingLlmTriage) {
+      existing.isNewArrival = false;
+      existing.newArrivalAcked = true;
+      existing.pendingLlmTriage = false;
+      changed = true;
+    }
+  }
+
+  if (normalized.replied && existing.status === 'active') {
+    const newlyReplied = !existing.replied;
+    existing.status = 'done';
+    existing.needsReply = false;
+    existing.snoozedUntil = null;
+    existing.isNewArrival = false;
+    existing.newArrivalAcked = true;
+    existing.pendingLlmTriage = false;
+    existing.repliedThreadFingerprint = threadFingerprint;
+    existing.userParticipatedInThread = true;
+    if (newlyReplied) {
+      existing.resolvedAt = now;
+    }
+    existing.resolvedBy = 'replied';
+    existing.actionTag = 'Replied';
+    existing.urgencyReason = 'Already replied';
+    if (typeof onAutoCompleteGoals === 'function') {
+      onAutoCompleteGoals();
+    }
+    changed = true;
+  }
+
+  return {
+    changed,
+    newArrivalDelta,
+    bodyExpanded,
+    addressingChanged,
+    previewChanged,
+    flagsChanged,
+    reopened,
+    clearedStaleReplied,
+    replyArrivedRaw,
+  };
+}
+
+function applyTriageUpdate(
+  existing,
+  normalized,
+  {
+    nextProfile,
+    config,
+    receivedAt,
+    hasExactTime,
+    receivedDisplay,
+    contentFingerprint,
+    threadFingerprint,
+    previewChanged,
+    bodyExpanded,
+    addressingChanged,
+    reopened,
+    clearedStaleReplied,
+    ignoreRead,
+    isTooOld,
+    now,
+  }
+) {
+  Object.assign(existing, normalized, {
+    accountEmail: nextProfile.accountEmail,
+    accountName: nextProfile.accountName,
+    receivedAt,
+    hasExactTime,
+    receivedDisplay,
+    contentFingerprint,
+    threadFingerprint,
+    lastUpdatedAt: now,
+  });
+  const local = analyzeEmailLocal(existing, config);
+  const preserveLlm = existing.summarySource && existing.summarySource !== 'local' && !previewChanged && !bodyExpanded && !addressingChanged && !reopened && !clearedStaleReplied;
+  existing.importanceScore = local.importanceScore;
+  existing.priority = local.priority;
+  existing.reasons = local.reasons;
+  existing.recipientRole = local.recipientRole;
+  existing.toPosition = Number.isInteger(local.toPosition) ? local.toPosition : -1;
+  existing.isPrimaryTo = Boolean(local.isPrimaryTo);
+  existing.userParticipatedInThread = Boolean(existing.userParticipatedInThread || local.userParticipatedInThread);
+  existing.involvement = local.involvement;
+  existing.isPassiveLoop = Boolean(local.isPassiveLoop);
+  existing.userMentioned = Boolean(local.userMentioned);
+  existing.addressedNames = Array.isArray(local.addressedNames) ? local.addressedNames : [];
+  existing.triageVersion = local.triageVersion || TRIAGE_VERSION;
+  if (local.isPassiveLoop && !existing.flagged && !existing.boosted) {
+    existing.isNewArrival = false;
+    existing.newArrivalAcked = true;
+    existing.pendingLlmTriage = false;
+  }
+  let llmCandidate = null;
+  if (local.isNoise && !existing.boosted) {
+    existing.isNoise = true;
+    existing.noiseReason = local.noiseReason || '';
+    existing.needsReply = false;
+    existing.actionTag = 'Filtered';
+    existing.urgencyReason = local.noiseReason || 'Filtered noise';
+    existing.isNewArrival = false;
+    existing.newArrivalAcked = true;
+    existing.pendingLlmTriage = false;
+  } else if (!preserveLlm) {
+    existing.summary = local.summary;
+    existing.actionTag = local.actionTag;
+    existing.needsReply = local.needsReply;
+    existing.urgencyReason = local.urgencyReason;
+    existing.summarySource = 'local';
+    existing.isNoise = Boolean(local.isNoise);
+    existing.noiseReason = local.noiseReason || '';
+    if (!normalized.replied && !ignoreRead && !isTooOld && !local.isNoise && !(local.isPassiveLoop && local.mentionStrength !== 'weak' && !existing.flagged && !existing.boosted)) {
+      llmCandidate = { email: { ...existing }, localResult: local };
+    }
+  } else if (existing.replied) {
+    existing.needsReply = false;
+    existing.actionTag = 'Replied';
+    existing.urgencyReason = 'Already replied';
+  } else if (ignoreRead) {
+    existing.needsReply = false;
+    existing.urgencyReason = buildUrgencyReason(existing.reasons, existing.actionTag, existing.priority, false, '');
+  } else if (local.isPassiveLoop && !existing.flagged && !existing.boosted) {
+    existing.needsReply = false;
+    existing.actionTag = local.actionTag;
+    existing.urgencyReason = local.urgencyReason;
+  } else {
+    existing.urgencyReason = buildUrgencyReason(existing.reasons, existing.actionTag, existing.priority, false, '');
+  }
+  return llmCandidate;
+}
+
 class MailPulseStore {
   constructor(dataDir = DEFAULT_DATA_DIR, options = {}) {
     this.dataDir = dataDir;
@@ -442,93 +827,26 @@ class MailPulseStore {
         const convId = String(raw.convId || '').trim();
         if (!convId) continue;
 
-        const id = `${profileId}::${convId}`;
-        const existing = this.state.emails[id];
-        const rawPreview = String(raw.preview || '').trim().slice(0, 400);
-        const previewChangedEarly = Boolean(existing && existing.preview !== rawPreview);
-        const rawBody = String(raw.bodyExcerpt || '').trim().slice(0, 1500);
-        const bodyExcerpt = rawBody || (previewChangedEarly ? '' : String(existing?.bodyExcerpt || '').trim().slice(0, 1500));
-        const rawLatest = String(raw.latestBodyExcerpt || '').trim().slice(0, 1500);
-        const latestBodyExcerpt = rawLatest || (previewChangedEarly ? '' : String(existing?.latestBodyExcerpt || '').trim().slice(0, 1500));
-        const rawThreadContext = String(raw.threadContext || '').trim().slice(0, 600);
-        const threadContext = rawThreadContext || String(existing?.threadContext || '').trim().slice(0, 600);
-        const rawTo = normalizeRecipients(raw.toRecipients);
-        const rawCc = normalizeRecipients(raw.ccRecipients);
-        const toRecipients = rawTo.length > 0 ? rawTo : normalizeRecipients(existing?.toRecipients);
-        const ccRecipients = rawCc.length > 0 ? rawCc : normalizeRecipients(existing?.ccRecipients);
-        const rawRole = String(raw.recipientRole || '').toLowerCase().trim();
-        const existingRole = String(existing?.recipientRole || '').toLowerCase().trim();
-        const hasFreshRpRecipients = rawTo.length > 0 || rawCc.length > 0;
-        let recipientRole = 'unknown';
-        if (rawRole === 'to' || rawRole === 'cc' || rawRole === 'bcc') {
-          recipientRole = (!hasFreshRpRecipients && rawRole === 'cc' && existingRole === 'to') ? 'to' : rawRole;
-        } else if (existingRole === 'to' || existingRole === 'cc' || existingRole === 'bcc' || existingRole === 'dl') {
-          recipientRole = existingRole;
-        }
-        const timeText = String(raw.timeText || existing?.timeText || '').trim().slice(0, 48);
-        const timeTitle = String(raw.timeTitle || existing?.timeTitle || '').trim().slice(0, 80);
-
-        const normalized = {
-          sender: String(raw.sender || existing?.sender || 'Unknown sender').trim().slice(0, 120),
-          senderEmail: sanitizeAccountEmail(raw.senderEmail || '') || String(raw.senderEmail || existing?.senderEmail || '').trim().toLowerCase().slice(0, 160),
-          subject: String(raw.subject || existing?.subject || '(No subject)').trim().slice(0, 240),
-          preview: rawPreview,
-          bodyExcerpt,
-          latestBodyExcerpt,
-          threadContext,
-          toRecipients,
-          ccRecipients,
-          recipientRole,
-          timeText,
-          timeTitle,
-          categories: Array.isArray(raw.categories)
-            ? raw.categories.map((c) => String(c || '').trim()).filter(Boolean).slice(0, 8)
-            : (Array.isArray(existing?.categories) ? existing.categories : []),
-          unread: Boolean(raw.unread),
-          flagged: Boolean(raw.flagged),
-          highImportance: Boolean(raw.highImportance),
-          mentioned: Boolean(raw.mentioned),
-          hasAttachments: Boolean(raw.hasAttachments),
-          replied: Boolean(raw.replied),
-          userParticipatedInThread: Boolean(existing?.userParticipatedInThread || raw.userParticipatedInThread),
-        };
-
-        const parsedTime = parseReceivedTime(normalized.timeText, now, {
-          timeTitle: normalized.timeTitle,
+        const matched = matchExistingEmail(raw, this.state.emails[`${profileId}::${String(raw.convId || '').trim()}`], nextProfile, {
           dateOrder,
-        });
-
-        let receivedAt = parsedTime.receivedAt;
-        let hasExactTime = parsedTime.hasExactTime;
-
-        // Preserve previously captured timestamp when Outlook reformats timeText (e.g. "3:01 PM" -> "Tue 3:01 PM" or "Wed 12/30")
-        if (existing && existing.preview === normalized.preview && existing.subject === normalized.subject && Number.isFinite(existing.receivedAt)) {
-          if (
-            !Number.isFinite(receivedAt) ||
-            (existing.hasExactTime && !hasExactTime) ||
-            Math.abs(receivedAt - existing.receivedAt) <= 12 * 3600000
-          ) {
-            receivedAt = existing.receivedAt;
-            hasExactTime = Boolean(existing.hasExactTime);
-          }
-        }
-
-        const receivedDisplay = Number.isFinite(receivedAt)
-          ? formatReceivedDisplay(receivedAt, normalized.timeText, now, hasExactTime)
-          : (parsedTime.receivedDisplay || normalized.timeText);
-
-        const contentFingerprint = computeContentFingerprint(normalized);
-        const threadFingerprint = computeThreadFingerprint(normalized);
-
-        const isTooOld = isEmailTooOld(
-          { receivedAt, firstSeenAt: existing?.firstSeenAt || now },
           maxEmailAgeHours,
-          now
-        );
-        const ignoreRead = ignoreReadEmails && !normalized.unread && !existing?.boosted;
-        const isFreshArrival = Number.isFinite(receivedAt)
-          ? (now - receivedAt <= NEW_ARRIVAL_MAX_AGE_MS)
-          : (rowIdx < 3);
+          ignoreReadEmails,
+          now,
+          rowIdx,
+        });
+        const {
+          id,
+          normalized,
+          receivedAt,
+          hasExactTime,
+          receivedDisplay,
+          contentFingerprint,
+          threadFingerprint,
+          isTooOld,
+          ignoreRead,
+          isFreshArrival,
+        } = matched;
+        const existing = this.state.emails[id];
 
         if (!existing) {
           const emailWithTime = {
@@ -671,153 +989,27 @@ class MailPulseStore {
           continue;
         }
 
-        const bodyExpanded = normalized.bodyExcerpt.length > (existing.bodyExcerpt || '').length + 20;
-        const addressingChanged =
-          existing.recipientRole !== normalized.recipientRole ||
-          (existing.latestBodyExcerpt || '') !== normalized.latestBodyExcerpt ||
-          (existing.threadContext || '') !== normalized.threadContext ||
-          Boolean(existing.userParticipatedInThread) !== Boolean(normalized.userParticipatedInThread) ||
-          !sameStringArray(existing.toRecipients, normalized.toRecipients) ||
-          !sameStringArray(existing.ccRecipients, normalized.ccRecipients);
-        const previewChanged = existing.preview !== normalized.preview;
-        const timeJumpedForward = Number.isFinite(receivedAt) && Number.isFinite(existing.receivedAt) && (receivedAt - existing.receivedAt > 2 * 60000);
-        const threadChanged = previewChanged || timeJumpedForward;
-        const newTurnAfterReply = Boolean(existing.repliedThreadFingerprint && existing.repliedThreadFingerprint !== threadFingerprint);
         const contentChanged = existing.contentFingerprint !== contentFingerprint;
         const timeMetaChanged = existing.receivedAt !== receivedAt || existing.receivedDisplay !== receivedDisplay || existing.timeTitle !== normalized.timeTitle;
-
-        const rpConfirmedLatestUserReply = Boolean(
-          (rpConfirmedLatestReplyConvId && rpConfirmedLatestReplyConvId === convId) ||
-          (!rpConfirmedLatestReplyConvId && rpConfirmedLatestReplySubject && rpConfirmedLatestReplySubject === normalized.subject.toLowerCase())
-        );
-
-        // Stale conversation-level replied icon recovery:
-        // Outlook keeps the "replied" icon on a conversation row even after a new unread reply arrives!
-        const isNewUnreadTurn = Boolean(normalized.unread && (threadChanged || newTurnAfterReply));
-        let clearedStaleReplied = false;
-        if (isNewUnreadTurn) {
-          if (existing.replied || normalized.replied || existing.resolvedBy === 'replied') {
-            existing.userParticipatedInThread = true;
-            normalized.userParticipatedInThread = true;
-          }
-          if (normalized.replied && !rpConfirmedLatestUserReply) {
-            normalized.replied = false;
-            existing.staleRepliedFingerprint = threadFingerprint;
-            clearedStaleReplied = true;
-          }
-          if (previewChanged) {
-            existing.threadHistory = pushThreadHistory(existing.threadHistory, {
-              sender: existing.sender,
-              preview: existing.preview,
-              summary: existing.summary,
-              timeText: existing.timeText,
-              at: existing.receivedAt || existing.lastUpdatedAt,
-            });
-          }
-        } else if (
-          normalized.replied &&
-          existing.staleRepliedFingerprint === threadFingerprint &&
-          !rpConfirmedLatestUserReply
-        ) {
-          // Outlook's stale conversation-level replied icon persists across subsequent polls
-          // (both while still unread and after reading) until the user actually replies to this turn.
-          normalized.replied = false;
-        } else if (normalized.replied && (!existing.replied || rpConfirmedLatestUserReply)) {
-          existing.repliedThreadFingerprint = threadFingerprint;
-          existing.userParticipatedInThread = true;
-          normalized.userParticipatedInThread = true;
-          existing.staleRepliedFingerprint = '';
-        }
-
-        const flagsChanged =
-          existing.unread !== normalized.unread ||
-          existing.flagged !== normalized.flagged ||
-          existing.highImportance !== normalized.highImportance ||
-          existing.mentioned !== normalized.mentioned ||
-          existing.replied !== normalized.replied ||
-          existing.hasAttachments !== normalized.hasAttachments;
-
-        // Auto-reopen resolved/dismissed thread when a new unread reply arrives (if not too old)
-        let reopened = false;
-        if (
-          (existing.status === 'done' || existing.status === 'dismissed') &&
-          normalized.unread &&
-          !normalized.replied &&
-          !isTooOld &&
-          (threadChanged || newTurnAfterReply || (!existing.unread && existing.resolvedBy !== 'replied'))
-        ) {
-          existing.status = 'active';
-          existing.snoozedUntil = null;
-          existing.lastRemindedAt = null;
-          existing.teamsNotifiedAt = null;
-          existing.firstSeenAt = now;
-          reopened = true;
-          changed = true;
-        }
-
-        // Pre-compute involvement when a new reply arrives so passive-loop replies don't trigger arrival toasts
-        const replyArrivedRaw = Boolean(
-          hadBaselineSync &&
-          hadFolderBaseline &&
-          normalized.unread &&
-          !normalized.replied &&
-          !isTooOld &&
-          (threadChanged || newTurnAfterReply) &&
-          isFreshArrival
-        );
-        if (replyArrivedRaw) {
-          const replyLocal = analyzeEmailLocal({
-            ...existing,
-            ...normalized,
-            accountEmail: nextProfile.accountEmail,
-            accountName: nextProfile.accountName,
-            threadHistory: existing.threadHistory || [],
-          }, config);
-          if (!(replyLocal.isPassiveLoop && !normalized.flagged && !existing.boosted) && !replyLocal.isNoise) {
-            existing.isNewArrival = true;
-            existing.newArrivalAcked = false;
-            existing.lastRemindedAt = null;
-            existing.teamsNotifiedAt = null;
-            existing.firstSeenAt = now;
-            newArrivalCount += 1;
-            changed = true;
-          } else {
-            existing.isNewArrival = false;
-            existing.newArrivalAcked = true;
-            changed = true;
-          }
-        }
-
-        // Reading an email in Edge clears any stale "New Email" arrival alert
-        if (existing.unread && !normalized.unread) {
-          if (existing.isNewArrival || existing.pendingLlmTriage) {
-            existing.isNewArrival = false;
-            existing.newArrivalAcked = true;
-            existing.pendingLlmTriage = false;
-            changed = true;
-          }
-        }
-
-        // Replying in Outlook automatically completes the reminder (auto-reopens if a new unread reply arrives)
-        if (normalized.replied && existing.status === 'active') {
-          const newlyReplied = !existing.replied;
-          existing.status = 'done';
-          existing.needsReply = false;
-          existing.snoozedUntil = null;
-          existing.isNewArrival = false;
-          existing.newArrivalAcked = true;
-          existing.pendingLlmTriage = false;
-          existing.repliedThreadFingerprint = threadFingerprint;
-          existing.userParticipatedInThread = true;
-          if (newlyReplied) {
-            existing.resolvedAt = now;
-          }
-          existing.resolvedBy = 'replied';
-          existing.actionTag = 'Replied';
-          existing.urgencyReason = 'Already replied';
-          this._autoCompleteLinkedGoals(id, now);
-          changed = true;
-        }
+        const replyState = mergeReplyState(existing, normalized, {
+          convId,
+          nextProfile,
+          config,
+          receivedAt,
+          threadFingerprint,
+          isTooOld,
+          ignoreRead,
+          isFreshArrival,
+          hadBaselineSync,
+          hadFolderBaseline,
+          rpConfirmedLatestReplyConvId,
+          rpConfirmedLatestReplySubject,
+          onNeedsLlm,
+          now,
+          onAutoCompleteGoals: () => this._autoCompleteLinkedGoals(id, now),
+        });
+        if (replyState.changed) changed = true;
+        newArrivalCount += replyState.newArrivalDelta;
 
         // Sync profile display info if user renamed/recolored the profile
         if (
@@ -842,70 +1034,33 @@ class MailPulseStore {
           changed = true;
         }
 
-        if (flagsChanged || contentChanged || bodyExpanded || addressingChanged || reopened || clearedStaleReplied) {
-          Object.assign(existing, normalized, {
-            accountEmail: nextProfile.accountEmail,
-            accountName: nextProfile.accountName,
+        if (
+          replyState.flagsChanged ||
+          contentChanged ||
+          replyState.bodyExpanded ||
+          replyState.addressingChanged ||
+          replyState.reopened ||
+          replyState.clearedStaleReplied ||
+          replyState.replyArrivedRaw
+        ) {
+          const candidate = applyTriageUpdate(existing, normalized, {
+            nextProfile,
+            config,
             receivedAt,
             hasExactTime,
             receivedDisplay,
             contentFingerprint,
             threadFingerprint,
-            lastUpdatedAt: now,
+            previewChanged: replyState.previewChanged,
+            bodyExpanded: replyState.bodyExpanded,
+            addressingChanged: replyState.addressingChanged,
+            reopened: replyState.reopened,
+            clearedStaleReplied: replyState.clearedStaleReplied,
+            ignoreRead,
+            isTooOld,
+            now,
           });
-          const local = analyzeEmailLocal(existing, config);
-          const preserveLlm = existing.summarySource && existing.summarySource !== 'local' && !previewChanged && !bodyExpanded && !addressingChanged && !reopened && !clearedStaleReplied;
-          existing.importanceScore = local.importanceScore;
-          existing.priority = local.priority;
-          existing.reasons = local.reasons;
-          existing.recipientRole = local.recipientRole;
-          existing.toPosition = Number.isInteger(local.toPosition) ? local.toPosition : -1;
-          existing.isPrimaryTo = Boolean(local.isPrimaryTo);
-          existing.userParticipatedInThread = Boolean(existing.userParticipatedInThread || local.userParticipatedInThread);
-          existing.involvement = local.involvement;
-          existing.isPassiveLoop = Boolean(local.isPassiveLoop);
-          existing.userMentioned = Boolean(local.userMentioned);
-          existing.addressedNames = Array.isArray(local.addressedNames) ? local.addressedNames : [];
-          existing.triageVersion = local.triageVersion || TRIAGE_VERSION;
-          if (local.isPassiveLoop && !existing.flagged && !existing.boosted) {
-            existing.isNewArrival = false;
-            existing.newArrivalAcked = true;
-            existing.pendingLlmTriage = false;
-          }
-          if (local.isNoise && !existing.boosted) {
-            existing.isNoise = true;
-            existing.noiseReason = local.noiseReason || '';
-            existing.needsReply = false;
-            existing.actionTag = 'Filtered';
-            existing.urgencyReason = local.noiseReason || 'Filtered noise';
-            existing.isNewArrival = false;
-            existing.newArrivalAcked = true;
-            existing.pendingLlmTriage = false;
-          } else if (!preserveLlm) {
-            existing.summary = local.summary;
-            existing.actionTag = local.actionTag;
-            existing.needsReply = local.needsReply;
-            existing.urgencyReason = local.urgencyReason;
-            existing.summarySource = 'local';
-            existing.isNoise = Boolean(local.isNoise);
-            existing.noiseReason = local.noiseReason || '';
-            if (!normalized.replied && !ignoreRead && !isTooOld && !local.isNoise && !(local.isPassiveLoop && local.mentionStrength !== 'weak' && !existing.flagged && !existing.boosted)) {
-              llmCandidates.push({ email: { ...existing }, localResult: local });
-            }
-          } else if (existing.replied) {
-            existing.needsReply = false;
-            existing.actionTag = 'Replied';
-            existing.urgencyReason = 'Already replied';
-          } else if (ignoreRead) {
-            existing.needsReply = false;
-            existing.urgencyReason = buildUrgencyReason(existing.reasons, existing.actionTag, existing.priority, false, '');
-          } else if (local.isPassiveLoop && !existing.flagged && !existing.boosted) {
-            existing.needsReply = false;
-            existing.actionTag = local.actionTag;
-            existing.urgencyReason = local.urgencyReason;
-          } else {
-            existing.urgencyReason = buildUrgencyReason(existing.reasons, existing.actionTag, existing.priority, false, '');
-          }
+          if (candidate) llmCandidates.push(candidate);
           changed = true;
         }
       }
@@ -1081,6 +1236,36 @@ class MailPulseStore {
         continue;
       }
       if (email.status !== 'active') continue;
+      const beforeSnapshot = JSON.stringify({
+        receivedAt: email.receivedAt,
+        hasExactTime: email.hasExactTime,
+        receivedDisplay: email.receivedDisplay,
+        status: email.status,
+        accountEmail: email.accountEmail,
+        accountName: email.accountName,
+        importanceScore: email.importanceScore,
+        priority: email.priority,
+        recipientRole: email.recipientRole,
+        toPosition: email.toPosition,
+        isPrimaryTo: email.isPrimaryTo,
+        userParticipatedInThread: email.userParticipatedInThread,
+        involvement: email.involvement,
+        isPassiveLoop: email.isPassiveLoop,
+        userMentioned: email.userMentioned,
+        addressedNames: email.addressedNames,
+        triageVersion: email.triageVersion,
+        isNewArrival: email.isNewArrival,
+        newArrivalAcked: email.newArrivalAcked,
+        pendingLlmTriage: email.pendingLlmTriage,
+        isNoise: email.isNoise,
+        noiseReason: email.noiseReason,
+        summary: email.summary,
+        actionTag: email.actionTag,
+        needsReply: email.needsReply,
+        urgencyReason: email.urgencyReason,
+        summarySource: email.summarySource,
+        reasons: email.reasons,
+      });
       const prevTriage = Number(email.triageVersion || 0);
       const dateOrder = dateOrderByProfile[email.profileId] || 'MDY';
 
@@ -1189,8 +1374,40 @@ class MailPulseStore {
         }
         email.urgencyReason = buildUrgencyReason(email.reasons, email.actionTag, email.priority, email.isNoise, email.noiseReason);
       }
-      email.lastUpdatedAt = now;
-      changed = true;
+      const afterSnapshot = JSON.stringify({
+        receivedAt: email.receivedAt,
+        hasExactTime: email.hasExactTime,
+        receivedDisplay: email.receivedDisplay,
+        status: email.status,
+        accountEmail: email.accountEmail,
+        accountName: email.accountName,
+        importanceScore: email.importanceScore,
+        priority: email.priority,
+        recipientRole: email.recipientRole,
+        toPosition: email.toPosition,
+        isPrimaryTo: email.isPrimaryTo,
+        userParticipatedInThread: email.userParticipatedInThread,
+        involvement: email.involvement,
+        isPassiveLoop: email.isPassiveLoop,
+        userMentioned: email.userMentioned,
+        addressedNames: email.addressedNames,
+        triageVersion: email.triageVersion,
+        isNewArrival: email.isNewArrival,
+        newArrivalAcked: email.newArrivalAcked,
+        pendingLlmTriage: email.pendingLlmTriage,
+        isNoise: email.isNoise,
+        noiseReason: email.noiseReason,
+        summary: email.summary,
+        actionTag: email.actionTag,
+        needsReply: email.needsReply,
+        urgencyReason: email.urgencyReason,
+        summarySource: email.summarySource,
+        reasons: email.reasons,
+      });
+      if (afterSnapshot !== beforeSnapshot) {
+        email.lastUpdatedAt = now;
+        changed = true;
+      }
     }
     if (changed) {
       this._bumpVersion();
@@ -1301,16 +1518,22 @@ class MailPulseStore {
   markReminded(emailIds, now = Date.now()) {
     const ids = Array.isArray(emailIds) ? emailIds : [];
     let count = 0;
+    let clearedNewArrival = false;
     for (const id of ids) {
       const email = this.state.emails[id];
       if (email) {
+        if (email.isNewArrival === true || email.newArrivalAcked === false) {
+          clearedNewArrival = true;
+        }
         email.lastRemindedAt = now;
         email.isNewArrival = false;
         email.newArrivalAcked = true;
         count += 1;
       }
     }
-    if (count > 0) {
+    if (clearedNewArrival) {
+      this._bumpVersion();
+    } else if (count > 0) {
       this._scheduleSave();
     }
     return count;

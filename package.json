@@ -8,6 +8,7 @@
     "widget": "python desktop/widget.py",
     "test": "node --test tests/*.test.js",
     "test:desktop": "python tests/desktop-widget.test.py",
+    "test:py": "python tests/desktop-widget.test.py",
     "generate-icons": "node scripts/generate-icons.js",
     "check": "node scripts/verify-project.js"
   },

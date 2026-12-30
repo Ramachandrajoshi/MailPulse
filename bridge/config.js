@@ -8,7 +8,7 @@ const { sanitizeAccountEmail } = require('./addressing');
 const DEFAULT_DATA_DIR = path.join(__dirname, 'data');
 
 const DEFAULT_ROLE_CONTEXT =
-  'Solution Architect — prioritize real customer/client emails, presales/RFP/opportunity discussions, project or technical architecture queries, escalations, and direct official requests from colleagues. Ignore promotions, ads, newsletters, Microsoft Teams notifications, automated meeting recaps (Read AI/Otter), calendar reminders, and system/quarantine notices.';
+  'Prioritize direct client or stakeholder emails, project deliverables, technical queries, escalations, approvals, and direct official requests from colleagues. Ignore promotions, ads, newsletters, Microsoft Teams notifications, automated meeting recaps (Read AI/Otter), calendar reminders, and system/quarantine notices.';
 
 const DEFAULT_SUMMARIZER = {
   provider: 'local', // 'local' | 'ollama' | 'gemini' | 'openai'
@@ -97,13 +97,53 @@ function normalizeEmailList(input) {
   return out;
 }
 
-function atomicWriteJson(filePath, data, { compact = false } = {}) {
+const RETRYABLE_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function sleepSync(ms) {
+  const delay = Math.max(0, Math.round(Number(ms) || 0));
+  if (delay <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+  } catch {
+    const end = Date.now() + delay;
+    while (Date.now() < end) {
+      // Fallback busy wait if SharedArrayBuffer is unavailable
+    }
+  }
+}
+
+function atomicWriteJson(filePath, data, { compact = false, retries = 5, retryDelayMs = 25, fsImpl = fs } = {}) {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
+  fsImpl.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   const payload = compact ? JSON.stringify(data) : JSON.stringify(data, null, 2);
-  fs.writeFileSync(tmpPath, payload, 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  fsImpl.writeFileSync(tmpPath, payload, 'utf8');
+
+  const maxAttempts = Math.max(1, Number(retries) || 5);
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      fsImpl.renameSync(tmpPath, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (RETRYABLE_FS_CODES.has(err?.code) && attempt < maxAttempts - 1) {
+        const waitMs = Math.min(100, retryDelayMs * Math.pow(2, attempt));
+        sleepSync(waitMs);
+        continue;
+      }
+      break;
+    }
+  }
+
+  try {
+    if (fsImpl.existsSync(tmpPath)) {
+      fsImpl.unlinkSync(tmpPath);
+    }
+  } catch {
+    // Best-effort cleanup of temp file
+  }
+  throw lastErr;
 }
 
 function clampInt(val, min, max, fallback) {
@@ -179,26 +219,96 @@ function normalizeConfig(raw, fallback = createDefaultConfig()) {
   };
 }
 
-function loadConfig(dataDir = DEFAULT_DATA_DIR) {
+function loadConfig(dataDir = DEFAULT_DATA_DIR, { fsImpl = fs, retries = 5, retryDelayMs = 25 } = {}) {
   const filePath = path.join(dataDir, 'config.json');
-  fs.mkdirSync(dataDir, { recursive: true });
-  if (fs.existsSync(filePath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  fsImpl.mkdirSync(dataDir, { recursive: true });
+  if (fsImpl.existsSync(filePath)) {
+    const maxAttempts = Math.max(1, Number(retries) || 5);
+    let parsed = null;
+    let readErr = null;
+    let syntaxAttempts = 0;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let raw = '';
+      try {
+        raw = fsImpl.readFileSync(filePath, 'utf8');
+      } catch (err) {
+        readErr = err;
+        if (RETRYABLE_FS_CODES.has(err?.code) && attempt < maxAttempts - 1) {
+          sleepSync(Math.min(100, retryDelayMs * Math.pow(2, attempt)));
+          continue;
+        }
+        // OS/lock failure — never overwrite existing config.json
+        console.error(`[MailPulse Config] Failed to read ${filePath} (${err?.code || err?.message}); keeping file intact.`);
+        return {
+          config: createDefaultConfig(),
+          configPath: filePath,
+          created: false,
+          error: err?.message || String(err),
+        };
+      }
+
+      if (!String(raw || '').trim() && syntaxAttempts < 2 && attempt < maxAttempts - 1) {
+        syntaxAttempts += 1;
+        sleepSync(Math.min(100, retryDelayMs * syntaxAttempts));
+        continue;
+      }
+
+      try {
+        parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new SyntaxError('config.json root value must be a JSON object');
+        }
+        readErr = null;
+        break;
+      } catch (err) {
+        readErr = err;
+        if (syntaxAttempts < 2 && attempt < maxAttempts - 1) {
+          syntaxAttempts += 1;
+          sleepSync(Math.min(100, retryDelayMs * syntaxAttempts));
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (!readErr && parsed) {
       const cfg = normalizeConfig(parsed);
       // Persist if any required field (e.g., token) was missing or repaired
       if (!parsed.token || parsed.token.length < 8) {
-        atomicWriteJson(filePath, cfg);
+        atomicWriteJson(filePath, cfg, { fsImpl, retries, retryDelayMs });
       }
       return { config: cfg, configPath: filePath, created: false };
-    } catch {
-      const cfg = createDefaultConfig();
-      atomicWriteJson(filePath, cfg);
-      return { config: cfg, configPath: filePath, created: true };
     }
+
+    // Truly corrupt JSON — back it up explicitly before falling back
+    const backupPath = path.join(dataDir, `config.json.corrupt.${Date.now()}`);
+    let backedUp = false;
+    try {
+      fsImpl.copyFileSync(filePath, backupPath);
+      backedUp = true;
+    } catch (backupErr) {
+      console.error(`[MailPulse Config] Could not back up corrupt config.json: ${backupErr?.message || backupErr}`);
+    }
+    const errMsg = readErr?.message || 'Corrupt config.json';
+    console.error(
+      `[MailPulse Config] Corrupt config.json detected (${errMsg}).${backedUp ? ` Backed up to ${backupPath}.` : ''} Creating fresh defaults.`
+    );
+    const cfg = createDefaultConfig();
+    if (backedUp) {
+      atomicWriteJson(filePath, cfg, { fsImpl, retries, retryDelayMs });
+    }
+    return {
+      config: cfg,
+      configPath: filePath,
+      created: false,
+      recoveredFromCorrupt: true,
+      backupPath: backedUp ? backupPath : null,
+      error: errMsg,
+    };
   }
   const cfg = createDefaultConfig();
-  atomicWriteJson(filePath, cfg);
+  atomicWriteJson(filePath, cfg, { fsImpl, retries, retryDelayMs });
   return { config: cfg, configPath: filePath, created: true };
 }
 
