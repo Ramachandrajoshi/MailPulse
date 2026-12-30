@@ -23,6 +23,8 @@ function defaultLocalConfig() {
     profileId: crypto.randomUUID(),
     profileName: '',
     profileColor: randomColor(),
+    accountEmailOverride: '',
+    accountNameOverride: '',
     bridgeUrl: C.DEFAULT_BRIDGE_URL,
     bridgeToken: '',
     desktopNotifications: true,
@@ -60,6 +62,12 @@ async function saveLocalConfig(patch) {
     bridgeUrl: normalizeBridgeUrl(patch.bridgeUrl !== undefined ? patch.bridgeUrl : current.bridgeUrl),
     bridgeToken: typeof patch.bridgeToken === 'string' ? patch.bridgeToken.trim() : current.bridgeToken,
     profileName: typeof patch.profileName === 'string' ? patch.profileName.trim().slice(0, 40) : current.profileName,
+    accountEmailOverride: typeof patch.accountEmailOverride === 'string'
+      ? patch.accountEmailOverride.trim().toLowerCase().slice(0, 120)
+      : (current.accountEmailOverride || ''),
+    accountNameOverride: typeof patch.accountNameOverride === 'string'
+      ? patch.accountNameOverride.trim().slice(0, 80)
+      : (current.accountNameOverride || ''),
     profileColor: /^#[0-9a-f]{6}$/i.test(patch.profileColor || '') ? patch.profileColor : current.profileColor,
   };
   await chrome.storage.local.set({ [C.STORAGE_KEYS.LOCAL_CONFIG]: next });
@@ -260,10 +268,11 @@ async function maybeFireDesktopNotifications(dueReminders, localConfig) {
     ackIds.push(email.id);
     createdCount += 1;
 
+    const isActionable = Boolean(email.needsReply || email.flagged || email.boosted);
     const prefix = email.priority === 'critical'
-      ? 'URGENT'
+      ? (isActionable ? 'URGENT' : 'URGENT · FYI')
       : email.priority === 'high'
-        ? 'Important'
+        ? (isActionable ? 'Important' : 'FYI')
         : isNewArrival
           ? 'New Email'
           : 'Reminder';
@@ -399,7 +408,9 @@ async function handleOutlookBatch(payload) {
   const localConfig = await getLocalConfig();
 
   // Persist Outlook tab health locally for popup display
-  const nextName = localConfig.profileName || deriveProfileName(payload.accountEmail, payload.host);
+  const effectiveEmail = localConfig.accountEmailOverride || payload.accountEmail || '';
+  const effectiveName = localConfig.accountNameOverride || payload.accountName || '';
+  const nextName = localConfig.profileName || deriveProfileName(effectiveEmail, payload.host);
   if (!localConfig.profileName && nextName) {
     localConfig.profileName = nextName;
     await saveLocalConfig({ profileName: nextName });
@@ -410,8 +421,8 @@ async function handleOutlookBatch(payload) {
       host: payload.host || '',
       folder: payload.folder || 'Inbox',
       watchingInbox: payload.watchingInbox !== false,
-      accountEmail: payload.accountEmail || '',
-      accountName: payload.accountName || '',
+      accountEmail: effectiveEmail,
+      accountName: effectiveName,
       messageCount: Array.isArray(payload.messages) ? payload.messages.length : 0,
       lastScanAt: Date.now(),
     },
@@ -430,7 +441,8 @@ async function handleOutlookBatch(payload) {
           profileId: localConfig.profileId,
           name: localConfig.profileName || nextName,
           color: localConfig.profileColor,
-          accountEmail: payload.accountEmail || '',
+          accountEmail: effectiveEmail,
+          accountName: effectiveName,
           host: payload.host || '',
         },
         folder: payload.folder || '',

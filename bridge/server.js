@@ -96,7 +96,7 @@ function createBridgeServer(options = {}) {
     }
   }
 
-  const store = new MailPulseStore(dataDir, { saveDebounceMs: options.saveDebounceMs ?? 250 });
+  const store = new MailPulseStore(dataDir, { saveDebounceMs: options.saveDebounceMs ?? 1000 });
   const sseClients = new Set();
   const inFlightLlm = new Set();
   const inFlightTeams = new Set();
@@ -357,6 +357,16 @@ function createBridgeServer(options = {}) {
         return;
       }
 
+      // Dismiss all active filtered noise emails in one call
+      if (req.method === 'POST' && pathname === '/api/emails/dismiss-filtered') {
+        const result = store.dismissAllFiltered(config);
+        if (result.dismissedCount > 0) {
+          broadcastSse('update', { version: result.version, dismissedFiltered: result.dismissedCount });
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
       // Email action endpoint
       const actionMatch = pathname.match(/^\/api\/emails\/([^/]+)\/action$/);
       if (req.method === 'POST' && actionMatch) {
@@ -425,12 +435,19 @@ function createBridgeServer(options = {}) {
       if (req.method === 'PUT' && pathname === '/api/settings') {
         const body = await readJsonBody(req);
         const prevRole = config.userRoleContext;
+        const prevAliases = JSON.stringify(config.userAliases || []);
+        const prevEmails = JSON.stringify(config.userEmails || []);
+        const prevTreatCc = config.treatCcAsFyi !== false;
         config = updateSettings(config, body);
         saveConfig(config, dataDir);
-        const roleChanged = config.userRoleContext !== prevRole;
+        const triageSettingsChanged =
+          config.userRoleContext !== prevRole ||
+          JSON.stringify(config.userAliases || []) !== prevAliases ||
+          JSON.stringify(config.userEmails || []) !== prevEmails ||
+          (config.treatCcAsFyi !== false) !== prevTreatCc;
         store.rescoreAllActive(config, Date.now(), {
-          onNeedsLlm: roleChanged ? scheduleLlmEnrichment : null,
-          forceLlmRetriage: roleChanged,
+          onNeedsLlm: triageSettingsChanged ? scheduleLlmEnrichment : null,
+          forceLlmRetriage: triageSettingsChanged,
         });
         broadcastSse('update', { version: store.state.version, settingsUpdated: true });
         sendJson(res, 200, {

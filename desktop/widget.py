@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import datetime
+import http.client
 import json
 import os
 from pathlib import Path
@@ -19,14 +20,14 @@ import threading
 import time
 import tkinter as tk
 from typing import Any, Callable
-import urllib.error
 import urllib.parse
-import urllib.request
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = ROOT_DIR / "bridge" / "data" / "config.json"
 
 POLL_INTERVAL_SEC = 3.0
+QUEUE_DRAIN_MS = 30
+PAGE_SIZE = 15
 TOAST_AUTO_HIDE_MS = 20000
 EDGE_MARGIN_PX = 16
 DRAWER_WIDTH = 384
@@ -195,7 +196,7 @@ def load_bridge_config(config_path: str | Path = DEFAULT_CONFIG_PATH) -> dict[st
 
 
 # ---------------------------------------------------------------------------
-# Bridge HTTP client (stdlib urllib only)
+# Bridge HTTP client (stdlib http.client with keep-alive pooling)
 # ---------------------------------------------------------------------------
 
 class BridgeClient:
@@ -204,6 +205,22 @@ class BridgeClient:
         self.timeout_sec = timeout_sec
         self._config: dict[str, Any] | None = None
         self._config_mtime: float | None = None
+        self._conn_lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._conn_key: tuple[str, int] | None = None
+
+    def _close_conn_locked(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+            self._conn_key = None
+
+    def close(self) -> None:
+        with self._conn_lock:
+            self._close_conn_locked()
 
     def _get_config(self, force_reload: bool = False) -> dict[str, Any] | None:
         try:
@@ -222,6 +239,7 @@ class BridgeClient:
         route: str,
         body: dict[str, Any] | None = None,
         retry_reload: bool = True,
+        retry_conn: bool = True,
     ) -> dict[str, Any]:
         cfg = self._get_config(force_reload=False)
         if not cfg:
@@ -231,44 +249,83 @@ class BridgeClient:
                 "error": "bridge/data/config.json not found yet. Run start-bridge.bat first.",
             }
 
-        url = f"{cfg['baseUrl']}{route}"
-        headers = {"X-MailPulse-Token": cfg["token"]}
+        host = str(cfg["host"])
+        port = int(cfg["port"])
+        key = (host, port)
+        headers = {
+            "X-MailPulse-Token": cfg["token"],
+            "Connection": "keep-alive",
+        }
         data_bytes = None
         if body is not None:
             headers["Content-Type"] = "application/json"
             data_bytes = json.dumps(body).encode("utf-8")
 
-        req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                raw_text = resp.read().decode("utf-8")
-                parsed = json.loads(raw_text) if raw_text else {}
-                return {"ok": True, "status": "connected", "data": parsed, "httpStatus": resp.status}
-        except urllib.error.HTTPError as err:
-            if err.code == 401 and retry_reload:
-                # Config token may have regenerated; reload once and retry
+            with self._conn_lock:
+                if self._conn is None or self._conn_key != key:
+                    self._close_conn_locked()
+                    self._conn = http.client.HTTPConnection(host, port, timeout=self.timeout_sec)
+                    self._conn_key = key
+                conn = self._conn
+                try:
+                    conn.request(method, route, body=data_bytes, headers=headers)
+                    resp = conn.getresponse()
+                    raw_bytes = resp.read()
+                    status_code = resp.status
+                    will_close = resp.will_close
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                ):
+                    self._close_conn_locked()
+                    if retry_conn:
+                        pass  # Retry outside lock below
+                    else:
+                        raise
+                    status_code = -1
+                    raw_bytes = b""
+                    will_close = True
+                else:
+                    if will_close:
+                        self._close_conn_locked()
+
+            if status_code == -1:
+                return self._request(method, route, body=body, retry_reload=retry_reload, retry_conn=False)
+
+            if status_code == 401 and retry_reload:
                 self._get_config(force_reload=True)
-                return self._request(method, route, body=body, retry_reload=False)
-            if err.code == 401:
+                return self._request(method, route, body=body, retry_reload=False, retry_conn=retry_conn)
+            if status_code == 401:
                 return {
                     "ok": False,
                     "status": "unauthorized",
                     "httpStatus": 401,
                     "error": "Pairing token rejected by bridge. Restart start-bridge.bat.",
                 }
-            return {
-                "ok": False,
-                "status": "offline",
-                "httpStatus": err.code,
-                "error": f"Bridge returned HTTP {err.code}",
-            }
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as err:
+            if status_code >= 400:
+                return {
+                    "ok": False,
+                    "status": "offline",
+                    "httpStatus": status_code,
+                    "error": f"Bridge returned HTTP {status_code}",
+                }
+
+            raw_text = raw_bytes.decode("utf-8")
+            parsed = json.loads(raw_text) if raw_text else {}
+            return {"ok": True, "status": "connected", "data": parsed, "httpStatus": status_code}
+        except (OSError, TimeoutError, http.client.HTTPException, json.JSONDecodeError) as err:
+            with self._conn_lock:
+                self._close_conn_locked()
             if retry_reload:
                 self._get_config(force_reload=True)
             return {
                 "ok": False,
                 "status": "offline",
-                "error": f"Bridge offline ({getattr(err, 'reason', err)}). Start start-bridge.bat.",
+                "error": f"Bridge offline ({err}). Start start-bridge.bat.",
             }
 
     def fetch_state(self, since_version: int = -1) -> dict[str, Any]:
@@ -289,6 +346,9 @@ class BridgeClient:
         if until is not None:
             payload["until"] = int(until)
         return self._request("POST", f"/api/emails/{encoded}/action", body=payload)
+
+    def dismiss_filtered(self) -> dict[str, Any]:
+        return self._request("POST", "/api/emails/dismiss-filtered", body={})
 
     def focus_profile(self, profile_id: str, email_id: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"profileId": profile_id}
@@ -478,6 +538,33 @@ def _priority_color(priority: str) -> str:
     return COLOR_OFFLINE
 
 
+def get_toast_header_meta(email: dict[str, Any]) -> tuple[str, str]:
+    prio = str(email.get("priority") or "normal")
+    is_new = bool(email.get("isNewArrival"))
+    is_actionable = bool(email.get("needsReply") or email.get("flagged") or email.get("boosted"))
+    if prio == "critical":
+        return (COLOR_CRITICAL, "URGENT" if is_actionable else "URGENT · FYI")
+    if prio == "high":
+        return (COLOR_HIGH, "NEEDS REPLY" if is_actionable else "IMPORTANT FYI")
+    if is_new:
+        return (BORDER_ACCENT, "NEW EMAIL")
+    return (COLOR_HIGH, "NEEDS REPLY" if is_actionable else "FYI")
+
+
+def get_loop_badge_text(email: dict[str, Any]) -> str:
+    if email.get("boosted") or email.get("flagged"):
+        return ""
+    if email.get("isPassiveLoop"):
+        if email.get("recipientRole") == "cc" or email.get("involvement") == "cc_fyi":
+            return "CC"
+        if email.get("involvement") == "self_sent":
+            return "SENT"
+        return "IN LOOP"
+    if email.get("recipientRole") == "cc":
+        return "CC"
+    return ""
+
+
 # ---------------------------------------------------------------------------
 # Desktop Assistant Application
 # ---------------------------------------------------------------------------
@@ -510,6 +597,9 @@ class MailPulseDesktopWidget:
         self.last_version = -1
         self.notice_text = ""
         self._notice_after_id: str | None = None
+        self._pending_actions = 0
+        self._action_seq = 0
+        self._visible_limit = PAGE_SIZE
 
         # Toast tracking
         self.toast_win: tk.Toplevel | None = None
@@ -572,12 +662,22 @@ class MailPulseDesktopWidget:
         self._content_sig: tuple[Any, ...] | None = None
         self._email_struct_sig: tuple[Any, ...] | None = None
         self._email_card_refs: dict[str, dict[str, Any]] = {}
-        self._last_tab_filter: tuple[str, str | None] | None = None
+        self._rendered_card_order: list[str] = []
+        self._empty_label: tk.Label | None = None
+        self._filtered_bar: tk.Frame | None = None
+        self._filtered_bar_label: tk.Label | None = None
+        self._filtered_bar_sig: int | None = None
+        self._show_more_btn: tk.Label | None = None
+        self._show_more_sig: int | None = None
+        self._last_tab_filter: tuple[str, str | None, bool] | None = None
 
         self._goals_widgets: dict[str, Any] | None = None
         self._goals_sc_sig: tuple[Any, ...] | None = None
         self._goals_list_sig: tuple[Any, ...] | None = None
         self._goals_entry: tk.Entry | None = None
+
+        # Single root-level mouse wheel handler (avoids ~800 recursive child bindings)
+        self.root.bind("<MouseWheel>", self._handle_root_mousewheel)
 
         if self.smoke_test:
             self._seed_smoke_state()
@@ -589,7 +689,7 @@ class MailPulseDesktopWidget:
         if not self.smoke_test and start_poller:
             self._poller = threading.Thread(target=self._poll_loop, daemon=True)
             self._poller.start()
-            self.root.after(150, self._drain_queue)
+            self.root.after(QUEUE_DRAIN_MS, self._drain_queue)
         elif self.smoke_test:
             # Render both pill and expanded drawer to verify layout, then exit 0
             self.root.after(120, self._smoke_step_expand)
@@ -633,10 +733,15 @@ class MailPulseDesktopWidget:
     # Background networking
     # ------------------------------------------------------------------
 
+    def _handle_root_mousewheel(self, event: tk.Event[Any]) -> None:
+        if self.expanded and self._canvas and self._canvas.winfo_exists() and self._canvas.winfo_ismapped():
+            self._canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
     def _poll_loop(self) -> None:
         while not self.stop_event.is_set():
+            seq = self._action_seq
             res = self.client.fetch_state(since_version=self.last_version)
-            self.ui_queue.put(("poll", res))
+            self.ui_queue.put(("poll", (res, seq)))
             self.refresh_event.wait(timeout=POLL_INTERVAL_SEC)
             self.refresh_event.clear()
 
@@ -662,23 +767,25 @@ class MailPulseDesktopWidget:
             while True:
                 kind, payload = self.ui_queue.get_nowait()
                 if kind == "poll":
-                    self._handle_poll_result(payload)
+                    if isinstance(payload, tuple) and len(payload) == 2:
+                        res, seq = payload
+                        self._handle_poll_result(res, seq=seq)
+                    else:
+                        self._handle_poll_result(payload)
                 elif kind == "action_done":
                     res, action = payload
+                    self._pending_actions = max(0, self._pending_actions - 1)
                     if res.get("ok"):
-                        if action == "done":
-                            self._show_notice("Marked done")
-                        elif action == "snooze":
-                            self._show_notice("Snoozed")
-                        elif action == "dismiss":
-                            self._show_notice("Dismissed")
-                        elif action == "mute_sender":
-                            self._show_notice("Muted sender")
-                        elif action == "boost":
-                            self._show_notice("Kept in Needs Reply")
-                        self._trigger_refresh(force=True)
+                        if isinstance(res.get("data"), dict) and res["data"].get("version") is not None:
+                            try:
+                                self.last_version = max(self.last_version, int(res["data"]["version"]))
+                            except (TypeError, ValueError):
+                                pass
+                        if self._pending_actions == 0:
+                            self._trigger_refresh(force=False)
                     else:
-                        self._show_notice(res.get("error") or "Action failed")
+                        self._show_notice(res.get("error") or "Action failed — syncing")
+                        self._trigger_refresh(force=True)
                 elif kind == "open_done":
                     res, profile_name = payload
                     if res.get("ok"):
@@ -687,17 +794,23 @@ class MailPulseDesktopWidget:
                         self._show_notice(res.get("error") or "Could not notify Edge profile")
                 elif kind == "goal_done":
                     res, msg = payload
+                    self._pending_actions = max(0, self._pending_actions - 1)
                     if res.get("ok"):
-                        self._show_notice(msg)
-                        self._trigger_refresh(force=True)
+                        if msg:
+                            self._show_notice(msg)
+                        if self._pending_actions == 0:
+                            self._trigger_refresh(force=True)
                     else:
                         self._show_notice(res.get("error") or "Goal action failed")
+                        self._trigger_refresh(force=True)
         except queue.Empty:
             pass
         if not self.stop_event.is_set():
-            self.root.after(150, self._drain_queue)
+            self.root.after(QUEUE_DRAIN_MS, self._drain_queue)
 
-    def _handle_poll_result(self, res: dict[str, Any]) -> None:
+    def _handle_poll_result(self, res: dict[str, Any], seq: int | None = None) -> None:
+        if seq is not None and (seq < self._action_seq or self._pending_actions > 0):
+            return
         status = res.get("status") or ("connected" if res.get("ok") else "offline")
         prev_status = self.conn_status
         self.conn_status = status
@@ -741,6 +854,65 @@ class MailPulseDesktopWidget:
         if self.expanded and self._rendered_mode == "drawer":
             self._update_notice_footer()
 
+    def _apply_optimistic_email_action(self, email_id: str, action: str) -> None:
+        if not isinstance(self.state, dict):
+            return
+        counts = self.state.setdefault("counts", {})
+        target_item: dict[str, Any] | None = None
+        removed_from: list[str] = []
+
+        for key in ("emails", "allUnread", "snoozed", "filtered", "dueReminders"):
+            lst = self.state.get(key)
+            if not isinstance(lst, list):
+                continue
+            new_lst = []
+            removed = False
+            for item in lst:
+                if isinstance(item, dict) and str(item.get("id") or "") == email_id:
+                    target_item = target_item or item
+                    removed = True
+                    continue
+                new_lst.append(item)
+            if removed:
+                self.state[key] = new_lst
+                removed_from.append(key)
+
+        if target_item is None:
+            return
+
+        prio = str(target_item.get("priority") or "normal")
+        if "emails" in removed_from:
+            counts["needsReply"] = max(0, int(counts.get("needsReply") or 0) - 1)
+            if prio == "critical":
+                counts["critical"] = max(0, int(counts.get("critical") or 0) - 1)
+            elif prio == "high":
+                counts["high"] = max(0, int(counts.get("high") or 0) - 1)
+        if "allUnread" in removed_from:
+            counts["unread"] = max(0, int(counts.get("unread") or 0) - 1)
+        if "snoozed" in removed_from:
+            counts["snoozed"] = max(0, int(counts.get("snoozed") or 0) - 1)
+        if "filtered" in removed_from:
+            counts["filtered"] = max(0, int(counts.get("filtered") or 0) - 1)
+
+        if action == "snooze":
+            snoozed = self.state.setdefault("snoozed", [])
+            snoozed.append(dict(target_item))
+            counts["snoozed"] = int(counts.get("snoozed") or 0) + 1
+        elif action == "mute_sender":
+            flt = self.state.setdefault("filtered", [])
+            muted = dict(target_item, isNoise=True, needsReply=False, actionTag="Filtered")
+            flt.insert(0, muted)
+            counts["filtered"] = int(counts.get("filtered") or 0) + 1
+        elif action == "boost":
+            emails = self.state.setdefault("emails", [])
+            rescued = dict(target_item, boosted=True, isNoise=False, needsReply=True)
+            emails.insert(0, rescued)
+            counts["needsReply"] = int(counts.get("needsReply") or 0) + 1
+            if prio == "critical":
+                counts["critical"] = int(counts.get("critical") or 0) + 1
+            elif prio == "high":
+                counts["high"] = int(counts.get("high") or 0) + 1
+
     def _perform_action(
         self,
         email_id: str,
@@ -751,11 +923,69 @@ class MailPulseDesktopWidget:
         self.open_snooze_id = None
         if self.toast_email and self.toast_email.get("id") == email_id:
             self._hide_toast()
+
+        # Optimistic UI update: card vanishes immediately (< 15 ms) without waiting on HTTP
+        self._apply_optimistic_email_action(email_id, action)
+        notice_map = {
+            "done": "Marked done",
+            "snooze": "Snoozed",
+            "unsnooze": "Unsnoozed",
+            "dismiss": "Dismissed",
+            "mute_sender": "Muted sender",
+            "boost": "Kept in Needs Reply",
+            "unboost": "Unpinned",
+        }
+        if action in notice_map:
+            self._show_notice(notice_map[action])
+        self._render_main()
+
+        self._action_seq += 1
+        self._pending_actions += 1
         self._run_async(
             lambda: self.client.send_action(email_id, action, minutes=minutes, until=until),
             "action_done",
             meta=action,
         )
+
+    def _dismiss_all_filtered(self) -> None:
+        if isinstance(self.state, dict):
+            self.state["filtered"] = []
+            counts = self.state.setdefault("counts", {})
+            counts["filtered"] = 0
+        self._visible_limit = PAGE_SIZE
+        self._show_notice("Cleared all filtered")
+        self._render_main()
+
+        self._action_seq += 1
+        self._pending_actions += 1
+        self._run_async(lambda: self.client.dismiss_filtered(), "action_done", meta="dismiss_filtered")
+
+    def _perform_goal_action(self, goal_id: str, action: str, msg: str) -> None:
+        if isinstance(self.state, dict) and isinstance(self.state.get("goals"), list):
+            goals = self.state["goals"]
+            if action == "toggle":
+                for g in goals:
+                    if str(g.get("id") or "") == goal_id:
+                        g["done"] = not bool(g.get("done"))
+                        break
+            elif action == "delete":
+                self.state["goals"] = [g for g in goals if str(g.get("id") or "") != goal_id]
+            goals_after = self.state["goals"]
+            done_cnt = sum(1 for g in goals_after if g.get("done"))
+            total_cnt = len(goals_after)
+            sc = self.state.setdefault("goalScorecard", {})
+            sc["goalsDone"] = done_cnt
+            sc["goalsTotal"] = total_cnt
+            sc["goalsPending"] = max(0, total_cnt - done_cnt)
+            counts = self.state.setdefault("counts", {})
+            counts["goalsDone"] = done_cnt
+            counts["goalsTotal"] = total_cnt
+            counts["goalsPending"] = max(0, total_cnt - done_cnt)
+            self._render_main()
+
+        self._action_seq += 1
+        self._pending_actions += 1
+        self._run_async(lambda: self.client.goal_action(goal_id, action), "goal_done", meta=msg)
 
     def _open_email(self, email: dict[str, Any]) -> None:
         if self.toast_email and self.toast_email.get("id") == email.get("id"):
@@ -797,6 +1027,10 @@ class MailPulseDesktopWidget:
         self.stop_event.set()
         self.refresh_event.set()
         self._hide_toast()
+        try:
+            self.client.close()
+        except Exception:
+            pass
         try:
             self.root.destroy()
         except tk.TclError:
@@ -883,7 +1117,8 @@ class MailPulseDesktopWidget:
             (
                 e
                 for e in due
-                if e.get("isNewArrival") or e.get("priority") in ("critical", "high") or e.get("boosted")
+                if not (e.get("isPassiveLoop") and not e.get("flagged") and not e.get("boosted"))
+                and (e.get("isNewArrival") or e.get("priority") in ("critical", "high") or e.get("boosted"))
             ),
             None,
         )
@@ -952,19 +1187,7 @@ class MailPulseDesktopWidget:
         self._hide_toast()
         self.toast_email = email
         prio = str(email.get("priority") or "normal")
-        is_new = bool(email.get("isNewArrival"))
-        if prio == "critical":
-            border_col = COLOR_CRITICAL
-            prio_lbl = "URGENT"
-        elif prio == "high":
-            border_col = COLOR_HIGH
-            prio_lbl = "NEEDS REPLY"
-        elif is_new:
-            border_col = BORDER_ACCENT
-            prio_lbl = "NEW EMAIL"
-        else:
-            border_col = COLOR_HIGH
-            prio_lbl = "NEEDS REPLY"
+        border_col, prio_lbl = get_toast_header_meta(email)
 
         win = tk.Toplevel(self.root)
         win.overrideredirect(True)
@@ -1180,7 +1403,15 @@ class MailPulseDesktopWidget:
         self._content_sig = None
         self._email_struct_sig = None
         self._email_card_refs = {}
+        self._rendered_card_order = []
+        self._empty_label = None
+        self._filtered_bar = None
+        self._filtered_bar_label = None
+        self._filtered_bar_sig = None
+        self._show_more_btn = None
+        self._show_more_sig = None
         self._last_tab_filter = None
+        self._visible_limit = PAGE_SIZE
 
         self._goals_widgets = None
         self._goals_sc_sig = None
@@ -1432,15 +1663,9 @@ class MailPulseDesktopWidget:
         def on_canvas_configure(event: tk.Event[Any]) -> None:
             canvas.itemconfigure(win_id, width=event.width)
 
-        def on_mousewheel(event: tk.Event[Any]) -> None:
-            if self._canvas and self._canvas.winfo_exists():
-                self._canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-        self._on_mousewheel = on_mousewheel
+        self._on_mousewheel = self._handle_root_mousewheel
         cards_frame.bind("<Configure>", on_frame_configure)
         canvas.bind("<Configure>", on_canvas_configure)
-        canvas.bind("<MouseWheel>", on_mousewheel)
-        cards_frame.bind("<MouseWheel>", on_mousewheel)
 
         self._place_window(DRAWER_WIDTH, DRAWER_HEIGHT, force=True)
 
@@ -1587,6 +1812,78 @@ class MailPulseDesktopWidget:
                     fg=FG_PRIMARY if active else FG_MUTED,
                 )
 
+    def _clear_cards_container(self) -> None:
+        if not self._cards_frame:
+            return
+        for child in self._cards_frame.winfo_children():
+            child.destroy()
+        self._email_card_refs = {}
+        self._rendered_card_order = []
+        self._empty_label = None
+        self._filtered_bar = None
+        self._filtered_bar_label = None
+        self._filtered_bar_sig = None
+        self._show_more_btn = None
+        self._show_more_sig = None
+        self._email_struct_sig = None
+        self._content_sig = None
+
+    def _ensure_filtered_bar(self) -> None:
+        if self._filtered_bar is not None or not self._cards_frame:
+            return
+        bar = tk.Frame(self._cards_frame, bg=BG_BASE)
+        lbl = tk.Label(bar, text="", bg=BG_BASE, fg=FG_MUTED, font=("Segoe UI", 8))
+        lbl.pack(side="left")
+        _make_button(
+            bar,
+            "Clear all",
+            self._dismiss_all_filtered,
+            bg=BG_BTN,
+            hover_bg=BG_BTN_HOVER,
+            fg=FG_PRIMARY,
+            padx=8,
+            pady=2,
+        ).pack(side="right")
+        self._filtered_bar = bar
+        self._filtered_bar_label = lbl
+        self._filtered_bar_sig = None
+
+    def _ensure_show_more_btn(self) -> None:
+        if self._show_more_btn is not None or not self._cards_frame:
+            return
+
+        def load_more() -> None:
+            self._visible_limit += PAGE_SIZE
+            self._render_main()
+
+        btn = _make_button(
+            self._cards_frame,
+            "",
+            load_more,
+            bg=BG_SURFACE,
+            hover_bg=BG_BTN,
+            fg=FG_TAG,
+            font=("Segoe UI", 8, "bold"),
+            padx=10,
+            pady=6,
+        )
+        self._show_more_btn = btn
+        self._show_more_sig = None
+
+    def _ensure_empty_label(self) -> None:
+        if self._empty_label is not None or not self._cards_frame:
+            return
+        self._empty_label = tk.Label(
+            self._cards_frame,
+            text="",
+            bg=BG_BASE,
+            fg=FG_MUTED,
+            font=("Segoe UI", 9),
+            wraplength=DRAWER_WIDTH - 70,
+            justify="center",
+            pady=36,
+        )
+
     def _update_drawer_ui(self) -> None:
         if not self._cards_frame or not self._canvas or not self._on_mousewheel:
             return
@@ -1608,39 +1905,47 @@ class MailPulseDesktopWidget:
 
         # Switching away from goals tab clears persistent goals widgets
         if self._goals_widgets is not None:
-            for child in self._cards_frame.winfo_children():
-                child.destroy()
+            self._clear_cards_container()
             self._goals_widgets = None
             self._goals_sc_sig = None
             self._goals_list_sig = None
             self._goals_entry = None
-            self._content_sig = None
-            self._email_struct_sig = None
-            self._email_card_refs = {}
+            self._last_tab_filter = None
 
         if self.active_tab == "needsReply":
             raw_list = state.get("emails") or []
             mode = "active"
+            total_count = len(raw_list)
         elif self.active_tab == "allUnread":
             raw_list = state.get("allUnread") or []
             mode = "allUnread"
+            total_count = len(raw_list)
         elif self.active_tab == "filtered":
             raw_list = state.get("filtered") or []
             mode = "filtered"
+            total_count = int(counts.get("filtered") or len(raw_list)) if not self.profile_filter else len(raw_list)
         else:
             raw_list = state.get("snoozed") or []
             mode = "snoozed"
+            total_count = len(raw_list)
 
-        items = filter_emails(raw_list, self.profile_filter)[:40]
+        filtered_items = filter_emails(raw_list, self.profile_filter)
         is_offline = self.conn_status != "connected"
         tab_ctx = (self.active_tab, self.profile_filter, is_offline)
+        switching_ctx = tab_ctx != self._last_tab_filter
+        if switching_ctx:
+            self._visible_limit = PAGE_SIZE
+
+        visible_items = filtered_items[:self._visible_limit]
+        remaining_count = max(0, len(filtered_items) - len(visible_items))
 
         item_entries: list[tuple[dict[str, Any], tuple[Any, ...], str]] = []
-        for email in items:
+        for email in visible_items:
             eid = str(email.get("id") or "")
             right_txt = format_card_time(email, mode)
             struct_key = (
                 eid,
+                mode,
                 str(email.get("priority") or "normal"),
                 bool(email.get("boosted")),
                 str(email.get("profileColor") or BORDER_ACCENT),
@@ -1652,15 +1957,18 @@ class MailPulseDesktopWidget:
                 str(email.get("actionTag") or "").strip(),
                 str(email.get("noiseReason") or "").strip(),
                 str(email.get("summarySource") or "local"),
+                str(email.get("recipientRole") or "unknown"),
+                bool(email.get("isPassiveLoop")),
+                bool(email.get("needsReply")),
                 self.open_snooze_id == eid,
             )
             item_entries.append((email, struct_key, right_txt))
 
-        content_sig = (tab_ctx, tuple((sk, rt) for _e, sk, rt in item_entries))
+        content_sig = (tab_ctx, total_count, remaining_count, tuple((sk, rt) for _e, sk, rt in item_entries))
         if content_sig == self._content_sig:
             return
 
-        struct_sig = (tab_ctx, tuple(sk for _e, sk, _rt in item_entries))
+        struct_sig = (tab_ctx, total_count, remaining_count, tuple(sk for _e, sk, _rt in item_entries))
         # Fast path: only waitingMinutes / snooze remaining text changed
         if item_entries and struct_sig == self._email_struct_sig:
             for email, _sk, right_txt in item_entries:
@@ -1672,17 +1980,121 @@ class MailPulseDesktopWidget:
             self._content_sig = content_sig
             return
 
-        tab_filter = (self.active_tab, self.profile_filter)
-        if tab_filter == self._last_tab_filter:
-            saved_y = self._canvas.yview()[0]
-        else:
-            saved_y = 0.0
+        saved_y = 0.0 if switching_ctx else self._canvas.yview()[0]
+        widgets_mutated = False
 
-        for child in self._cards_frame.winfo_children():
-            child.destroy()
-        self._email_card_refs = {}
+        # Manage top "Clear all (N)" bar on Filtered tab
+        show_filtered_bar = mode == "filtered" and len(filtered_items) > 0
+        if show_filtered_bar:
+            self._ensure_filtered_bar()
+            assert self._filtered_bar is not None and self._filtered_bar_label is not None
+            if self._filtered_bar_sig != total_count:
+                self._filtered_bar_sig = total_count
+                self._filtered_bar_label.configure(text=f"{total_count} filtered noise email{'s' if total_count != 1 else ''}")
+            if self._filtered_bar.winfo_manager() != "pack":
+                self._filtered_bar.pack(side="top", fill="x", pady=(0, 6))
+                widgets_mutated = True
+        elif self._filtered_bar is not None and self._filtered_bar.winfo_manager() == "pack":
+            self._filtered_bar.pack_forget()
+            widgets_mutated = True
 
+        # Incremental reconciliation: destroy ONLY removed or changed cards
+        desired_by_id = {str(e.get("id") or ""): (e, sk, rt) for e, sk, rt in item_entries}
+        desired_order = [str(e.get("id") or "") for e, _sk, _rt in item_entries]
+
+        for old_eid in list(self._email_card_refs.keys()):
+            ref = self._email_card_refs[old_eid]
+            desired = desired_by_id.get(old_eid)
+            if desired is None or ref.get("struct_key") != desired[1]:
+                ref["outer"].destroy()
+                del self._email_card_refs[old_eid]
+                widgets_mutated = True
+
+        # Check whether surviving cards remain in relative desired order
+        surviving_old = [eid for eid in self._rendered_card_order if eid in self._email_card_refs]
+        surviving_new = [eid for eid in desired_order if eid in self._email_card_refs]
+        order_changed = surviving_old != surviving_new
+
+        # Manage bottom Show More button
+        if remaining_count > 0:
+            self._ensure_show_more_btn()
+            assert self._show_more_btn is not None
+            if self._show_more_sig != remaining_count:
+                self._show_more_sig = remaining_count
+                _update_button(self._show_more_btn, text=f"Show more ({remaining_count} remaining)")
+        elif self._show_more_btn is not None and self._show_more_btn.winfo_manager() == "pack":
+            self._show_more_btn.pack_forget()
+            widgets_mutated = True
+
+        # Ensure empty label is hidden when cards exist
+        if item_entries and self._empty_label is not None and self._empty_label.winfo_manager() == "pack":
+            self._empty_label.pack_forget()
+            widgets_mutated = True
+
+        # If order changed, repack surviving cards cleanly (without destroying them)
+        if order_changed:
+            for eid in surviving_new:
+                self._email_card_refs[eid]["outer"].pack_forget()
+            widgets_mutated = True
+
+        # Update surviving cards in place & create ONLY missing cards in exact slot order
+        for idx, (email, sk, right_txt) in enumerate(item_entries):
+            eid = str(email.get("id") or "")
+            existing_ref = self._email_card_refs.get(eid)
+            if existing_ref is not None and not order_changed:
+                if existing_ref["right_txt"] != right_txt:
+                    existing_ref["time_lbl"].configure(text=right_txt)
+                    existing_ref["right_txt"] = right_txt
+                continue
+
+            # Find next already-packed card widget to insert before
+            pack_before: tk.Misc | None = None
+            for j in range(idx + 1, len(desired_order)):
+                nxt_ref = self._email_card_refs.get(desired_order[j])
+                if nxt_ref is not None and nxt_ref["outer"].winfo_manager() == "pack":
+                    pack_before = nxt_ref["outer"]
+                    break
+            if pack_before is None and self._show_more_btn is not None and self._show_more_btn.winfo_manager() == "pack":
+                pack_before = self._show_more_btn
+
+            if existing_ref is not None:
+                # Repack surviving widget (order_changed path)
+                if pack_before is not None:
+                    existing_ref["outer"].pack(before=pack_before, fill="x", pady=(0, 8))
+                else:
+                    existing_ref["outer"].pack(fill="x", pady=(0, 8))
+                if existing_ref["right_txt"] != right_txt:
+                    existing_ref["time_lbl"].configure(text=right_txt)
+                    existing_ref["right_txt"] = right_txt
+            else:
+                self._build_card(
+                    self._cards_frame,
+                    email,
+                    mode,
+                    on_mousewheel,
+                    right_txt,
+                    struct_key=sk,
+                    pack_before=pack_before,
+                )
+                widgets_mutated = True
+
+        # Keep filtered_bar pinned at very top if visible
+        if show_filtered_bar and self._filtered_bar is not None and desired_order:
+            first_outer = self._email_card_refs[desired_order[0]]["outer"]
+            self._filtered_bar.pack(before=first_outer, side="top", fill="x", pady=(0, 6))
+
+        # Keep Show More button pinned at bottom if needed
+        if remaining_count > 0 and self._show_more_btn is not None:
+            if self._show_more_btn.winfo_manager() != "pack":
+                self._show_more_btn.pack(fill="x", pady=(2, 6))
+                widgets_mutated = True
+            elif desired_order:
+                self._show_more_btn.pack(after=self._email_card_refs[desired_order[-1]]["outer"], fill="x", pady=(2, 6))
+
+        # Show empty message when list is empty
         if not item_entries:
+            self._ensure_empty_label()
+            assert self._empty_label is not None
             empty_msg = (
                 "Waiting for bridge connection…"
                 if is_offline
@@ -1694,39 +2106,31 @@ class MailPulseDesktopWidget:
                 if self.active_tab == "filtered"
                 else "No snoozed reminders."
             )
-            tk.Label(
-                self._cards_frame,
-                text=empty_msg,
-                bg=BG_BASE,
-                fg=FG_MUTED,
-                font=("Segoe UI", 9),
-                wraplength=DRAWER_WIDTH - 70,
-                justify="center",
-                pady=36,
-            ).pack(fill="x")
-        else:
-            for email, _sk, right_txt in item_entries:
-                self._build_card(self._cards_frame, email, mode, on_mousewheel, right_txt)
+            self._empty_label.configure(text=empty_msg)
+            if self._empty_label.winfo_manager() != "pack":
+                self._empty_label.pack(fill="x")
+                widgets_mutated = True
 
+        self._rendered_card_order = desired_order
         self._content_sig = content_sig
         self._email_struct_sig = struct_sig
-        self._last_tab_filter = tab_filter
+        self._last_tab_filter = tab_ctx
 
-        self._canvas.update_idletasks()
-        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
-        self._canvas.yview_moveto(saved_y)
+        if widgets_mutated:
+            self._canvas.update_idletasks()
+            self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+        if switching_ctx:
+            self._canvas.yview_moveto(0.0)
+        elif widgets_mutated:
+            self._canvas.yview_moveto(saved_y)
 
     def _ensure_goals_skeleton(self, on_mousewheel: Callable[[tk.Event[Any]], None]) -> dict[str, Any]:
         assert self._cards_frame is not None
         if self._goals_widgets is not None:
             return self._goals_widgets
 
-        for child in self._cards_frame.winfo_children():
-            child.destroy()
-        self._email_card_refs = {}
-        self._email_struct_sig = None
-        self._content_sig = None
-        self._last_tab_filter = ("goals", self.profile_filter)
+        self._clear_cards_container()
+        self._last_tab_filter = ("goals", self.profile_filter, self.conn_status != "connected")
 
         # Scorecard card
         sc_card = tk.Frame(
@@ -1873,7 +2277,7 @@ class MailPulseDesktopWidget:
             _make_button(
                 row,
                 "✓" if done else "○",
-                lambda i=gid: self._run_async(lambda: self.client.goal_action(i, "toggle"), "goal_done", meta="Updated goal"),
+                lambda i=gid: self._perform_goal_action(i, "toggle", "Updated goal"),
                 bg=BG_DONE if done else BG_BTN,
                 hover_bg=BG_DONE_HOVER if done else BG_BTN_HOVER,
                 padx=6,
@@ -1895,7 +2299,7 @@ class MailPulseDesktopWidget:
             _make_button(
                 row,
                 "×",
-                lambda i=gid: self._run_async(lambda: self.client.goal_action(i, "delete"), "goal_done", meta="Deleted goal"),
+                lambda i=gid: self._perform_goal_action(i, "delete", "Deleted goal"),
                 bg=BG_CARD,
                 hover_bg=BG_BTN,
                 fg=FG_MUTED,
@@ -1912,12 +2316,17 @@ class MailPulseDesktopWidget:
         mode: str,
         on_mousewheel: Callable[[tk.Event[Any]], None],
         right_txt: str | None = None,
+        struct_key: tuple[Any, ...] | None = None,
+        pack_before: tk.Misc | None = None,
     ) -> None:
         prio = str(email.get("priority") or "normal")
         stripe_col = _priority_color(prio)
 
         outer = tk.Frame(parent, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER_SUBTLE)
-        outer.pack(fill="x", pady=(0, 8))
+        if pack_before is not None:
+            outer.pack(before=pack_before, fill="x", pady=(0, 8))
+        else:
+            outer.pack(fill="x", pady=(0, 8))
 
         tk.Frame(outer, bg=stripe_col, width=4).pack(side="left", fill="y")
 
@@ -1936,6 +2345,10 @@ class MailPulseDesktopWidget:
 
         prio_label = "PINNED" if email.get("boosted") else ("URGENT" if prio == "critical" else prio.upper())
         tk.Label(top, text=prio_label, bg=BG_CARD, fg=stripe_col, font=("Segoe UI", 7, "bold")).pack(side="left", padx=(6, 0))
+
+        loop_badge = get_loop_badge_text(email)
+        if loop_badge:
+            tk.Label(top, text=loop_badge, bg="#334155", fg=FG_SECONDARY, font=("Segoe UI", 6, "bold"), padx=4, pady=0).pack(side="left", padx=(5, 0))
 
         if right_txt is None:
             right_txt = format_card_time(email, mode)
@@ -2058,15 +2471,9 @@ class MailPulseDesktopWidget:
             "outer": outer,
             "time_lbl": time_lbl,
             "right_txt": right_txt,
+            "struct_key": struct_key,
+            "mode": mode,
         }
-
-        # Forward mouse wheel events from card children to canvas
-        def bind_wheel_recursive(w: tk.Misc) -> None:
-            w.bind("<MouseWheel>", on_mousewheel)
-            for c in w.winfo_children():
-                bind_wheel_recursive(c)
-
-        bind_wheel_recursive(outer)
 
 
 def main(argv: list[str] | None = None) -> int:

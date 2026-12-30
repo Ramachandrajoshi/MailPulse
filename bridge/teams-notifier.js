@@ -42,6 +42,11 @@ function shouldNotifyTeams(email, config = {}, now = Date.now()) {
   }
 
   const minPriority = teams.minPriority || 'needs_reply';
+  const isPassive = Boolean(email.isPassiveLoop && !email.boosted && !email.flagged);
+  if (isPassive && minPriority !== 'all_work') {
+    return { send: false, reason: 'passive_loop' };
+  }
+
   let matchesPriority = false;
   if (minPriority === 'critical') {
     matchesPriority = Boolean(email.priority === 'critical' || email.boosted);
@@ -93,14 +98,32 @@ function shouldNotifyTeams(email, config = {}, now = Date.now()) {
 function buildHeaderMeta(email, options = {}) {
   const isReminder = Boolean(options.isReminder);
   const prio = String(email.priority || 'normal');
+  const isActionable = Boolean(email.needsReply || email.flagged || email.boosted);
   if (isReminder) {
+    if (!isActionable) {
+      return {
+        label: prio === 'critical' ? 'REMINDER · URGENT FYI' : 'REMINDER · FYI',
+        color: prio === 'critical' ? 'Attention' : 'Accent',
+      };
+    }
     return {
       label: prio === 'critical' ? 'REMINDER · URGENT' : 'REMINDER · NEEDS REPLY',
       color: prio === 'critical' ? 'Attention' : 'Warning',
     };
   }
-  if (prio === 'critical') return { label: 'URGENT EMAIL', color: 'Attention' };
-  if (email.needsReply || prio === 'high' || email.flagged) return { label: 'NEEDS REPLY', color: 'Warning' };
+  if (prio === 'critical') {
+    return isActionable
+      ? { label: 'URGENT EMAIL', color: 'Attention' }
+      : { label: 'URGENT · FYI', color: 'Attention' };
+  }
+  if (isActionable) return { label: 'NEEDS REPLY', color: 'Warning' };
+  if (prio === 'high') return { label: 'IMPORTANT FYI', color: 'Accent' };
+  if (email.isPassiveLoop && (email.recipientRole === 'cc' || email.involvement === 'cc_fyi')) {
+    return { label: 'CC · FYI', color: 'Accent' };
+  }
+  if (email.isPassiveLoop && email.involvement === 'other_addressed') {
+    return { label: 'FYI · IN LOOP', color: 'Accent' };
+  }
   return { label: 'NEW WORK EMAIL', color: 'Accent' };
 }
 

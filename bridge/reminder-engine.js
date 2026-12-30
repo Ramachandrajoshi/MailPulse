@@ -52,14 +52,14 @@ function evaluateReminders(emails, config = {}, now = Date.now()) {
       continue;
     }
 
-    // Filtered noise stays visible only in the Filtered tab unless user pinned/boosted it
-    if (email.isNoise && !email.boosted) {
-      filteredList.push(enriched);
+    // Ignore emails older than maxEmailAgeHours unless explicitly pinned/boosted (prevents ancient noise from piling up)
+    if (!email.boosted && isEmailTooOld(email, maxEmailAgeHours, now)) {
       continue;
     }
 
-    // Ignore emails older than maxEmailAgeHours unless explicitly pinned/boosted
-    if (!email.boosted && isEmailTooOld(email, maxEmailAgeHours, now)) {
+    // Filtered noise stays visible only in the Filtered tab unless user pinned/boosted it
+    if (email.isNoise && !email.boosted) {
+      filteredList.push(enriched);
       continue;
     }
 
@@ -72,11 +72,14 @@ function evaluateReminders(emails, config = {}, now = Date.now()) {
       activeUnread.push(enriched);
     }
 
+    const isPassive = Boolean(email.isPassiveLoop && !email.boosted && !email.flagged);
     const isActionable = Boolean(
-      email.needsReply ||
-      email.boosted ||
-      email.flagged ||
-      (email.unread && (email.priority === 'critical' || email.priority === 'high'))
+      !isPassive && (
+        email.needsReply ||
+        email.boosted ||
+        email.flagged ||
+        (email.unread && (email.priority === 'critical' || email.priority === 'high'))
+      )
     );
 
     if (!isActionable) {

@@ -346,3 +346,325 @@ test('respects ignoreReadEmails default and opt-out, includes Received in LLM pr
   assert.ok(capturedPrompt.includes('Received: Yesterday, 4:00 PM'));
   assert.ok(llmRes.urgencyReason.length > 60 && llmRes.urgencyReason.includes('production cutover'));
 });
+
+test('demotes CC-only (even VIP/highImportance/urgent) and other-addressed emails, respects manual overrides and opt-out', () => {
+  const baseIdentity = {
+    accountName: 'Ramachandra Joshi',
+    accountEmail: 'ramachandra.joshi@company.com',
+  };
+  const cfg = {
+    userAliases: ['Ram'],
+    vipSenders: ['vip@client.com'],
+    treatCcAsFyi: true,
+  };
+
+  // Pure CC with VIP + highImportance + urgent keyword + ? -> STILL capped as CC · FYI
+  const ccOnly = analyzeEmailLocal({
+    ...baseIdentity,
+    sender: 'Client VP',
+    senderEmail: 'vip@client.com',
+    subject: 'URGENT: Approval needed by EOD?',
+    preview: 'Dear Rajesh, please approve the rollout ASAP.',
+    toRecipients: ['Rajesh Kumar'],
+    ccRecipients: ['You'],
+    unread: true,
+    highImportance: true,
+  }, cfg);
+  assert.equal(ccOnly.involvement, 'cc_fyi');
+  assert.equal(ccOnly.isPassiveLoop, true);
+  assert.equal(ccOnly.needsReply, false);
+  assert.equal(ccOnly.priority, 'normal');
+  assert.ok(ccOnly.importanceScore <= 44);
+  assert.equal(ccOnly.actionTag, 'CC · FYI');
+
+  // CC with direct @mention stays actionable
+  const ccMentioned = analyzeEmailLocal({
+    ...baseIdentity,
+    sender: 'Client VP',
+    senderEmail: 'vip@client.com',
+    subject: 'RFP sizing',
+    preview: 'Dear Rajesh, @Ram please validate the GPU count ASAP.',
+    toRecipients: ['Rajesh Kumar'],
+    ccRecipients: ['You'],
+    unread: true,
+  }, cfg);
+  assert.equal(ccMentioned.involvement, 'cc_mentioned');
+  assert.equal(ccMentioned.isPassiveLoop, false);
+  assert.equal(ccMentioned.needsReply, true);
+  assert.ok(ccMentioned.importanceScore >= 60);
+
+  // Flagged / boosted manual override ALWAYS wins over CC demotion
+  const flaggedCc = analyzeEmailLocal({
+    ...baseIdentity,
+    sender: 'Client VP',
+    senderEmail: 'vip@client.com',
+    subject: 'Quote check',
+    preview: 'Dear Rajesh, please confirm.',
+    toRecipients: ['Rajesh'],
+    ccRecipients: ['You'],
+    unread: true,
+    flagged: true,
+  }, cfg);
+  assert.equal(flaggedCc.isPassiveLoop, false);
+  assert.equal(flaggedCc.needsReply, true);
+
+  // treatCcAsFyi: false restores legacy scoring
+  const optOutCc = analyzeEmailLocal({
+    ...baseIdentity,
+    sender: 'Client VP',
+    senderEmail: 'vip@client.com',
+    subject: 'URGENT: Approval needed?',
+    preview: 'Dear Rajesh, please approve ASAP.',
+    toRecipients: ['Rajesh'],
+    ccRecipients: ['You'],
+    unread: true,
+  }, { ...cfg, treatCcAsFyi: false });
+  assert.equal(optOutCc.isPassiveLoop, false);
+  assert.equal(optOutCc.needsReply, true);
+
+  // Self-sent email
+  const selfSent = analyzeEmailLocal({
+    ...baseIdentity,
+    sender: 'Ramachandra Joshi',
+    senderEmail: 'ramachandra.joshi@company.com',
+    subject: 'Reminder',
+    preview: 'Check prod logs tomorrow?',
+    unread: true,
+  }, cfg);
+  assert.equal(selfSent.involvement, 'self_sent');
+  assert.equal(selfSent.isPassiveLoop, true);
+  assert.equal(selfSent.needsReply, false);
+  assert.equal(selfSent.actionTag, 'Sent by you');
+  assert.ok(selfSent.importanceScore <= 20);
+});
+
+test('LLM prompt includes identity/To/Cc and mergeLlmOutput enforces post-LLM passive-loop guardrails', async () => {
+  const email = {
+    accountName: 'Ramachandra Joshi',
+    accountEmail: 'ramachandra.joshi@company.com',
+    sender: 'Client VP',
+    senderEmail: 'vp@client.com',
+    subject: 'URGENT: Revised quote needed',
+    preview: 'Dear Rajesh Sir, please share the revised quote today.',
+    toRecipients: ['Rajesh Kumar'],
+    ccRecipients: ['You'],
+    unread: true,
+  };
+  const cfg = {
+    userAliases: ['Ram'],
+    summarizer: { provider: 'openai', baseUrl: 'http://127.0.0.1:9999/v1', model: 'qwen3', apiKey: 'test', minScoreForLlm: 0 },
+  };
+  const local = analyzeEmailLocal(email, cfg);
+  let capturedPrompt = '';
+
+  const guarded = await summarizeWithLlm(
+    email,
+    local,
+    cfg,
+    async (_url, opts) => {
+      capturedPrompt = JSON.parse(opts.body).messages[1].content;
+      return {
+        ok: true,
+        async json() {
+          return {
+            choices: [{
+              message: {
+                // Hallucinating LLM tries to mark pure CC as critical work_action
+                content: JSON.stringify({
+                  summary: 'VP asks Rajesh for revised quote.',
+                  actionTag: 'Urgent quote',
+                  needsReply: true,
+                  addressedToUser: true,
+                  importanceScore: 92,
+                  shouldIgnore: false,
+                  category: 'work_action',
+                  reason: 'Urgent quote requested',
+                }),
+              },
+            }],
+          };
+        },
+      };
+    },
+    { force: true }
+  );
+
+  assert.ok(capturedPrompt.includes('User identity:'));
+  assert.ok(capturedPrompt.includes('Recipient role: cc'));
+  assert.ok(capturedPrompt.includes('To: Rajesh Kumar'));
+  assert.ok(capturedPrompt.includes('Cc: You'));
+  assert.ok(capturedPrompt.includes('addressedToUser'));
+
+  // Deterministic guardrail overrides LLM hallucination
+  assert.equal(guarded.isPassiveLoop, true);
+  assert.equal(guarded.needsReply, false);
+  assert.equal(guarded.priority, 'normal');
+  assert.ok(guarded.importanceScore <= 44);
+  assert.equal(guarded.actionTag, 'CC · FYI');
+
+  // addressedToUser: false on direct_unknown demotes to passive FYI
+  const unknownEmail = {
+    accountName: 'Ramachandra Joshi',
+    accountEmail: 'ramachandra.joshi@company.com',
+    sender: 'PM',
+    senderEmail: 'pm@company.com',
+    subject: 'Status update',
+    preview: 'Sharing weekly progress report.',
+    unread: true,
+  };
+  const unknownRes = await summarizeWithLlm(
+    unknownEmail,
+    analyzeEmailLocal(unknownEmail, cfg),
+    cfg,
+    async () => ({
+      ok: true,
+      async json() {
+        return {
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                summary: 'Weekly progress report.',
+                actionTag: 'Review & reply',
+                needsReply: true,
+                addressedToUser: false,
+                importanceScore: 70,
+                shouldIgnore: false,
+                category: 'work_fyi',
+                reason: 'General update',
+              }),
+            },
+          }],
+        };
+      },
+    }),
+    { force: true }
+  );
+  assert.equal(unknownRes.isPassiveLoop, true);
+  assert.equal(unknownRes.needsReply, false);
+  assert.ok(unknownRes.importanceScore <= 44);
+
+  // Weak mention in CC lets LLM semantically disambiguate indirect ask vs third-person narrative
+  const weakMentionCc = {
+    accountName: 'Ramachandra Joshi',
+    accountEmail: 'ramachandra.joshi@company.com',
+    sender: 'PM',
+    senderEmail: 'pm@company.com',
+    subject: 'GPU Sizing',
+    preview: 'Hi Rajesh, see if Ram has thoughts on the GPU sizing before Friday.',
+    toRecipients: ['Rajesh Kumar'],
+    ccRecipients: ['You'],
+    unread: true,
+  };
+  const weakLocal = analyzeEmailLocal(weakMentionCc, cfg);
+  assert.equal(weakLocal.mentionStrength, 'weak');
+  assert.equal(weakLocal.isPassiveLoop, true);
+  const weakLlm = await summarizeWithLlm(
+    weakMentionCc,
+    weakLocal,
+    cfg,
+    async () => ({
+      ok: true,
+      async json() {
+        return {
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                summary: 'PM asks Rajesh to get Ram’s input on GPU sizing before Friday.',
+                actionTag: 'Architecture input',
+                needsReply: true,
+                addressedToUser: true,
+                importanceScore: 68,
+                shouldIgnore: false,
+                category: 'work_action',
+                reason: 'Indirectly requests your GPU sizing thoughts',
+              }),
+            },
+          }],
+        };
+      },
+    }),
+    { force: true }
+  );
+  assert.equal(weakLlm.isPassiveLoop, false);
+  assert.equal(weakLlm.needsReply, true);
+  assert.equal(weakLlm.priority, 'high');
+});
+
+test('scores primary To #1 active-thread reply without greeting or question mark as actionable and passes prior thread context to LLM', async () => {
+  const cfg = {
+    userEmails: ['ramachandra.joshi@client.example.com'],
+    userAliases: ['Ram'],
+    summarizer: { provider: 'openai', baseUrl: 'http://127.0.0.1:9999/v1', model: 'qwen3', apiKey: 'test', minScoreForLlm: 10 },
+  };
+  const threadReplyEmail = {
+    sender: 'Alex Meyer',
+    senderEmail: 'alex.meyer@vendor.example.com',
+    subject: 'ClientA - Start - Migration',
+    preview: 'I disabled RDP and restricted VPN access to the deployment server.',
+    toRecipients: ['Ramachandra Joshi <ramachandra.joshi@client.example.com>', 'Rajesh Kumar <rajesh@client.example.com>'],
+    unread: true,
+    userParticipatedInThread: true,
+    threadContext: 'Can we keep RDP open during the cutover window this weekend?',
+    threadHistory: [{ sender: 'Ramachandra Joshi', preview: 'Please confirm server access plan before we deploy.', timeText: '7:10 PM' }],
+  };
+
+  const local = analyzeEmailLocal(threadReplyEmail, cfg);
+  assert.equal(local.isPrimaryTo, true);
+  assert.equal(local.toPosition, 0);
+  assert.equal(local.isPassiveLoop, false);
+  assert.equal(local.needsReply, true);
+  assert.ok(local.importanceScore >= 70, `expected >=70, got ${local.importanceScore}`);
+  assert.ok(local.reasons.some((r) => r.includes('Primary recipient')));
+  assert.ok(local.reasons.some((r) => r.includes('Active thread reply')));
+
+  let capturedPrompt = '';
+  const llmRes = await summarizeWithLlm(
+    threadReplyEmail,
+    local,
+    cfg,
+    async (_url, opts) => {
+      capturedPrompt = JSON.parse(opts.body).messages[1].content;
+      return {
+        ok: true,
+        async json() {
+          return {
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  summary: 'Alex disabled RDP and restricted VPN access to the deployment server.',
+                  actionTag: 'Security update',
+                  needsReply: true,
+                  addressedToUser: true,
+                  importanceScore: 76,
+                  shouldIgnore: false,
+                  category: 'work_action',
+                  reason: 'Direct reply to your migration access question',
+                }),
+              },
+            }],
+          };
+        },
+      };
+    },
+    { force: true }
+  );
+  assert.ok(capturedPrompt.includes('User emails: ramachandra.joshi@client.example.com'));
+  assert.ok(capturedPrompt.includes('To position: 1st/primary in To'));
+  assert.ok(capturedPrompt.includes('Active thread participation: true'));
+  assert.ok(capturedPrompt.includes('Prior thread context (background only):'));
+  assert.ok(capturedPrompt.includes('cutover window'));
+  assert.equal(llmRes.priority, 'critical');
+  assert.equal(llmRes.needsReply, true);
+  assert.equal(llmRes.isPrimaryTo, true);
+
+  // CC-only reply on an active thread STILL stays demoted to CC · FYI
+  const ccActive = analyzeEmailLocal({
+    ...threadReplyEmail,
+    toRecipients: ['Rajesh Kumar <rajesh@client.example.com>'],
+    ccRecipients: ['Ramachandra Joshi <ramachandra.joshi@client.example.com>'],
+  }, cfg);
+  assert.equal(ccActive.isPassiveLoop, true);
+  assert.equal(ccActive.needsReply, false);
+  assert.equal(ccActive.priority, 'normal');
+  assert.equal(ccActive.actionTag, 'CC · FYI');
+});

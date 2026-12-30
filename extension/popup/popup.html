@@ -55,6 +55,11 @@
       </div>
 
       <div class="field">
+        <label for="accountEmailOverride">Your Account Email (optional override)</label>
+        <input id="accountEmailOverride" type="text" placeholder="e.g. you@company.com (if hidden by Outlook)" maxlength="120" />
+      </div>
+
+      <div class="field">
         <label>Profile Color</label>
         <div id="colorSwatches" class="swatches"></div>
       </div>
@@ -130,6 +135,21 @@
         <label for="userRoleContext">Your Role &amp; Focus (guides AI triage)</label>
         <textarea id="userRoleContext" rows="3" placeholder="e.g. Solution Architect — prioritize real customers, RFP/project queries, and official requests."></textarea>
       </div>
+
+      <div class="field">
+        <label for="userAliases">Your Names / Nicknames (comma separated)</label>
+        <input id="userAliases" type="text" placeholder="e.g. Ram, Ramachandra, RJ" />
+      </div>
+
+      <div class="field">
+        <label for="userEmails">Your Email Addresses (all accounts, comma separated)</label>
+        <input id="userEmails" type="text" placeholder="e.g. you@work.com, you@client.com" />
+      </div>
+
+      <label class="toggle" style="margin-bottom:9px">
+        <input id="treatCcAsFyi" type="checkbox" checked />
+        <span>Treat CC &amp; other-addressed emails as FYI unless mentioned</span>
+      </label>
 
       <label class="toggle" style="margin-bottom:9px">
         <input id="filterNoise" type="checkbox" checked />

@@ -112,8 +112,22 @@
       folderInfo.folderName,
       folderInfo.isInboxLike ? '1' : '0',
       accountInfo.accountEmail,
-      readingPane ? `${readingPane.convId}:${readingPane.bodyExcerpt.length}` : '',
-      messages.map((m) => `${m.convId}:${m.unread ? 1 : 0}${m.flagged ? 1 : 0}${m.replied ? 1 : 0}${m.highImportance ? 1 : 0}${m.timeText}`).join('|'),
+      accountInfo.accountName || '',
+      readingPane
+        ? [
+            readingPane.convId,
+            readingPane.recipientRole || 'unknown',
+            (readingPane.toRecipients || []).length,
+            (readingPane.ccRecipients || []).length,
+            readingPane.userReplied ? 1 : 0,
+            readingPane.threadHasUserReply ? 1 : 0,
+            (readingPane.threadContext || '').length,
+            (readingPane.bodyExcerpt || '').length,
+            (readingPane.latestBodyExcerpt || '').length,
+            P.stableHash(readingPane.latestBodyExcerpt || ''),
+          ].join(':')
+        : '',
+      messages.map((m) => `${m.convId}:${m.unread ? 1 : 0}${m.flagged ? 1 : 0}${m.replied ? 1 : 0}${m.highImportance ? 1 : 0}${m.recipientRole === 'cc' ? 'c' : ''}${m.timeText}`).join('|'),
     ].join('||');
 
     if (!force && sig === lastPayloadSig && (now - lastHeartbeatAt) < PERIODIC_MS) {

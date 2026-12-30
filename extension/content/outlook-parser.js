@@ -45,8 +45,12 @@
   const ATTACHMENT_EXT_RE = /\.(pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|zip|rar|7z|csv|txt|mp4|msg|eml)$/i;
   const FILE_SIZE_RE = /^\d+(?:\.\d+)?\s*(?:B|KB|MB|GB)$/i;
 
+  function stripPuaGlyphs(text) {
+    return String(text || '').replace(/[\uE000-\uF8FF]/g, ' ');
+  }
+
   function cleanText(text) {
-    return String(text || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+    return stripPuaGlyphs(text).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
   }
 
   function stableHash(str) {
@@ -85,15 +89,17 @@
   function normalizeFolderLabel(raw) {
     const cleaned = cleanText(raw);
     if (!cleaned) return '';
-    // Strip trailing unread count numbers (e.g. "Inbox 12", "Inbox (5)", "Sent Items 2 unread")
+    // Strip PUA-stripped Outlook selection/item badges (e.g. "Sent Itemsselected", "Draftsselected[1]item", "Inbox 12 unread")
     return cleaned
-      .replace(/\s+\d+\s*(unread|selected|total)?$/i, '')
+      .replace(/\[\d+\]\s*items?/gi, '')
+      .replace(/selected\s*$/i, '')
+      .replace(/\s+\d+\s*(?:unread|selected|total|items?)?$/i, '')
       .replace(/\s*\(\d+\)\s*$/, '')
       .trim();
   }
 
   function isNonInboxFolderName(name) {
-    const lower = String(name || '').toLowerCase().trim();
+    const lower = normalizeFolderLabel(name).toLowerCase().trim();
     if (!lower) return false;
     return NON_INBOX_FOLDERS.some((bad) => lower === bad || lower.startsWith(`${bad} `));
   }
@@ -145,36 +151,192 @@
     return { folderName: 'Inbox', isInboxLike: true };
   }
 
+  const GLUED_TLD_RE = /^(com|net|org|edu|gov|mil|io|co|in|uk|us|de|fr|eu|au|ca|jp|sg|ae|sa|ai|info|biz|me|dev|app|tech|cloud|microsoft)(view|account|manage|signout|signin|sign|profile|settings|open|close|menu|details|button|outlook|office|mail|more|switch|help|support|available|busy|away|offline|status|notifications?|preferences?|edit|add|home|click|here)\w*$/i;
+
+  function sanitizeEmail(raw) {
+    if (typeof raw !== 'string') return '';
+    let s = stripPuaGlyphs(raw).trim();
+    if (!s) return '';
+    s = s.replace(
+      /(\.(?:com|net|org|edu|gov|mil|io|co|in|uk|us|de|fr|eu|au|ca|jp|sg|ae|sa|ai|info|biz|me|dev|app|tech|cloud))([A-Z][a-zA-Z]*)/g,
+      '$1 $2'
+    );
+    const match = s.match(EMAIL_RE);
+    if (!match) return '';
+    let email = match[0].toLowerCase().trim().replace(/^[<("'[.,;:]+|[>)"'.,;:]+$/g, '');
+    const atIdx = email.indexOf('@');
+    if (atIdx <= 0 || atIdx !== email.lastIndexOf('@')) return '';
+    let local = email.slice(0, atIdx);
+    const domain = email.slice(atIdx + 1);
+    if (!local || !domain || local.length > 64 || email.length > 120) return '';
+    if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return '';
+    if (domain.includes('..') || domain.startsWith('.') || domain.endsWith('.')) return '';
+    const labels = domain.split('.');
+    if (labels.length < 2) return '';
+    let tld = labels[labels.length - 1];
+    const glued = tld.match(GLUED_TLD_RE);
+    if (glued) {
+      tld = glued[1].toLowerCase();
+      labels[labels.length - 1] = tld;
+    }
+    for (const label of labels) {
+      if (!label || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) return '';
+    }
+    if (!/^[a-z]{2,12}$/.test(tld)) return '';
+    const localParts = local.split('.');
+    if (localParts.length === 2) {
+      const [first, last] = localParts;
+      if (last.length >= 3 && first.startsWith(last) && first.length >= last.length + 4) {
+        const repairedFirst = first.slice(last.length);
+        if (/^[a-z][a-z0-9_%+-]*$/.test(repairedFirst)) {
+          local = `${repairedFirst}.${last}`;
+        }
+      }
+    }
+    return `${local}@${labels.join('.')}`;
+  }
+
+  function collectTextWithSpaces(rootEl) {
+    const parts = [];
+    function walk(node) {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const txt = cleanText(node.nodeValue || node.textContent || '');
+        if (txt) parts.push(txt);
+        return;
+      }
+      if (node.nodeType === 1) {
+        const tag = String(node.tagName || '').toUpperCase();
+        if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT' || tag === 'SVG' || tag === 'PATH') return;
+        const children = node.childNodes || [];
+        if (children.length === 0) {
+          const txt = cleanText(node.textContent || '');
+          if (txt) parts.push(txt);
+          return;
+        }
+        for (let i = 0; i < children.length; i++) {
+          walk(children[i]);
+        }
+      }
+    }
+    walk(rootEl);
+    return cleanText(parts.join(' '));
+  }
+
   function detectAccountInfo(doc) {
     if (!doc) return { accountEmail: '', accountName: '' };
 
-    const candidates = [
-      queryOne(doc, '#O365_MainLink_Me'),
-      queryOne(doc, '[aria-label*="Account manager" i]'),
-      queryOne(doc, '[id*="mectrl"]'),
-      queryOne(doc, '#meInitialsButton'),
-    ].filter(Boolean);
+    const selectors = [
+      '#O365_MainLink_Me',
+      '[aria-label*="Account manager" i]',
+      '[aria-label*="Account profile" i]',
+      '[aria-label*="Profile for" i]',
+      '[id*="mectrl"]',
+      '#meInitialsButton',
+      '[data-testid*="mectrl"]',
+      'img[alt*="@"]',
+    ];
+    const candidates = [];
+    const seen = new Set();
+    for (const sel of selectors) {
+      for (const el of queryAll(doc, sel)) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          candidates.push(el);
+        }
+      }
+    }
 
     let accountEmail = '';
     let accountName = '';
 
     for (const el of candidates) {
-      const combined = cleanText(`${getAttr(el, 'aria-label')} ${getAttr(el, 'title')} ${el.textContent || ''}`);
-      if (!combined) continue;
-      const emailMatch = combined.match(EMAIL_RE);
-      if (emailMatch && !accountEmail) {
-        accountEmail = emailMatch[0].toLowerCase();
+      const attrs = [getAttr(el, 'aria-label'), getAttr(el, 'title'), getAttr(el, 'alt')];
+      for (const child of queryAll(el, '[aria-label], [title], img[alt]')) {
+        attrs.push(getAttr(child, 'aria-label'), getAttr(child, 'title'), getAttr(child, 'alt'));
       }
-      // Common M365 format: "Account manager for Jane Doe"
-      const nameMatch = combined.match(/account manager for\s+([^,(]+?)(?:\s*\(|\s*,|$)/i);
-      if (nameMatch && !accountName) {
-        accountName = cleanText(nameMatch[1]);
+      const textSpaced = collectTextWithSpaces(el);
+      const chunks = [...attrs, textSpaced].map(cleanText).filter(Boolean);
+
+      for (const chunk of chunks) {
+        if (!accountEmail) {
+          const e = sanitizeEmail(chunk);
+          if (e) accountEmail = e;
+        }
+        if (!accountName) {
+          // Common M365 format: "Account manager for Jane Doe (jane@company.com)"
+          const m1 = chunk.match(/account manager for\s+([^,(|]+?)(?:\s*\(|\s*,|\s*\||$)/i);
+          if (m1) {
+            const candidate = cleanText(m1[1]);
+            if (candidate && candidate.length >= 2 && !EMAIL_RE.test(candidate)) {
+              accountName = candidate;
+            }
+          } else {
+            const m2 = chunk.match(/account\s+for\s+([^,(|]+?)(?:\s*\(|\s*,|\s*\||$)/i);
+            if (m2) {
+              const candidate = cleanText(m2[1]);
+              if (candidate && candidate.length >= 2 && !EMAIL_RE.test(candidate)) {
+                accountName = candidate;
+              }
+            }
+          }
+        }
+        if (!accountName) {
+          // Format: "Jane Doe, jane@company.com" or "Jane Doe (jane@company.com)"
+          const m3 = chunk.match(/^([A-Za-z][A-Za-z.'-]*(?:\s+[A-Za-z][A-Za-z.'-]*){1,3})\s*[,(]\s*[a-z0-9._%+-]+@/i);
+          if (m3) {
+            const candidate = cleanText(m3[1]);
+            if (candidate && !/^(account manager|outlook|microsoft|profile)/i.test(candidate)) {
+              accountName = candidate;
+            }
+          }
+        }
       }
     }
 
     if (!accountEmail && doc.title) {
-      const match = String(doc.title).match(EMAIL_RE);
-      if (match) accountEmail = match[0].toLowerCase();
+      const e = sanitizeEmail(String(doc.title));
+      if (e) accountEmail = e;
+    }
+
+    if (!accountEmail) {
+      const href = String(
+        (doc.location && doc.location.href) ||
+        (typeof window !== 'undefined' && window.location && window.location.href) ||
+        ''
+      );
+      if (href) {
+        let decoded = href;
+        try { decoded = decodeURIComponent(href); } catch { /* ignore */ }
+        const pathMatch = decoded.match(/\/mail\/([^/?#]+@[^/?#]+)/i);
+        const hintMatch = decoded.match(/[?&]login_hint=([^&#]+)/i);
+        const candidateUrlEmail = sanitizeEmail((pathMatch && pathMatch[1]) || (hintMatch && hintMatch[1]) || '');
+        if (candidateUrlEmail) accountEmail = candidateUrlEmail;
+      }
+    }
+
+    if (!accountName && doc.title) {
+      const parts = cleanText(doc.title).split(/\s+[-–—]\s+/);
+      for (const p of parts) {
+        const part = cleanText(p);
+        if (!part || EMAIL_RE.test(part)) continue;
+        const lower = part.toLowerCase();
+        if (
+          lower === 'mail' ||
+          lower === 'outlook' ||
+          lower === 'inbox' ||
+          lower === 'calendar' ||
+          lower === 'focused' ||
+          lower === 'other' ||
+          isNonInboxFolderName(part)
+        ) {
+          continue;
+        }
+        if (/^[A-Za-z][A-Za-z.'-]*(?:\s+[A-Za-z][A-Za-z.'-]*){1,3}$/.test(part)) {
+          accountName = part;
+          break;
+        }
+      }
     }
 
     return { accountEmail, accountName };
@@ -323,6 +485,11 @@
       hasChild('[aria-label*="You replied" i], [title*="You replied" i], [data-icon-name="MailReply"], [data-icon-name="MailReplyAll"], [data-icon-name="ArrowReply"], [data-icon-name="ArrowReplyAll"]') ||
       repliedLabelHit;
 
+    const isCcRow =
+      getAttr(row, 'data-is-cc').toLowerCase() === 'true' ||
+      Boolean(queryOne(row, '[data-is-cc="true"], [aria-label="Cc" i], [title="Cc" i], [aria-label*="in Cc" i], [aria-label*="copied you" i]')) ||
+      /\b(?:in\s+cc|cc['’]?d|cc\s+only|cc:\s*you)\b/i.test(ariaLabel);
+
     return {
       unread,
       flagged,
@@ -330,6 +497,7 @@
       mentioned,
       hasAttachments,
       replied,
+      recipientRole: isCcRow ? 'cc' : 'unknown',
     };
   }
 
@@ -541,14 +709,25 @@
     if (isAttachmentPillRow(sender, subject, preview)) return null;
 
     const cleanTimeText = cleanText(timeText).slice(0, 48);
+    const cleanSubject = cleanText(subject).slice(0, 240);
+    const hasConvId = Boolean(
+      cleanText(getAttr(row, 'data-convid')) ||
+      queryOne(row, '[data-convid]') ||
+      getClosest(row, '[data-convid]')
+    );
+    // Reject ghost rows scraped from non-mail listboxes (e.g. Reading Pane / compose recipient suggestions)
+    if (!hasConvId && !cleanTimeText && !preview && (!cleanSubject || cleanSubject === '(No subject)')) {
+      return null;
+    }
+
     const timeTitle = cleanText(extractTimeTitleFromRow(row, cleanTimeText)).slice(0, 80);
-    const convId = resolveConvId(row, sender, subject, cleanTimeText);
+    const convId = resolveConvId(row, sender, cleanSubject, cleanTimeText);
 
     return {
       convId,
       sender: cleanText(sender).slice(0, 120) || 'Unknown sender',
       senderEmail,
-      subject: cleanText(subject).slice(0, 240) || '(No subject)',
+      subject: cleanSubject || '(No subject)',
       preview,
       timeText: cleanTimeText,
       timeTitle,
@@ -567,18 +746,50 @@
     return Boolean(parent.closest('[role="option"], [data-convid]'));
   }
 
+  const EXCLUDED_OPTION_ANCESTORS = '[aria-label*="Reading Pane" i], [data-app-section="ReadingPane"], [role="dialog"], [role="menu"], [role="combobox"]';
+  const PICKER_LISTBOX_LABEL_RE = /\b(?:recipients?|people|suggestions?|contacts?|to|cc|bcc|auto-?complete|picker)\b/i;
+
+  function isExcludedListbox(lb) {
+    if (!lb) return true;
+    if (getClosest(lb, EXCLUDED_OPTION_ANCESTORS)) return true;
+    const aria = cleanText(getAttr(lb, 'aria-label'));
+    if (aria && !/message list/i.test(aria) && PICKER_LISTBOX_LABEL_RE.test(aria)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isExcludedOption(el) {
+    if (!el) return true;
+    if (getClosest(el, EXCLUDED_OPTION_ANCESTORS)) return true;
+    const lb = getClosest(el, '[role="listbox"]');
+    if (lb && isExcludedListbox(lb)) return true;
+    return false;
+  }
+
   function extractMessagesFromDocument(doc, maxRows = 40) {
     if (!doc) return [];
-    const optionRows = queryAll(doc, '[role="listbox"] [role="option"]');
-    const convRows = queryAll(doc, '[data-convid]');
+    const listboxes = queryAll(doc, '[role="listbox"]').filter((lb) => !isExcludedListbox(lb));
+    const mailListboxes = listboxes.filter(
+      (lb) => Boolean(queryOne(lb, '[data-convid]')) || /message list/i.test(getAttr(lb, 'aria-label'))
+    );
+    const activeListboxes = mailListboxes.length > 0 ? mailListboxes : listboxes;
 
-    // Prefer [role="listbox"] [role="option"] (which usually holds the full aria-label),
-    // skip any [role="option"] nested inside another row (e.g. inline attachment pills),
+    const optionRows = [];
+    for (const lb of activeListboxes) {
+      for (const opt of queryAll(lb, '[role="option"]')) {
+        optionRows.push(opt);
+      }
+    }
+    const convRows = queryAll(doc, '[data-convid]').filter((cr) => !isExcludedOption(cr));
+
+    // Prefer [role="listbox"] [role="option"] from message listboxes,
+    // skip any [role="option"] nested inside another row or excluded pickers/reading pane,
     // and include any [data-convid] elements not already covered by an option row.
     const candidateRows = [];
     const seenNodes = new Set();
     for (const opt of optionRows) {
-      if (isNestedRow(opt)) continue;
+      if (isNestedRow(opt) || isExcludedOption(opt)) continue;
       if (!seenNodes.has(opt)) {
         seenNodes.add(opt);
         candidateRows.push(opt);
@@ -586,7 +797,7 @@
     }
     for (const cr of convRows) {
       const enclosingOpt = getClosest(cr, '[role="option"]');
-      const target = enclosingOpt && !isNestedRow(enclosingOpt) ? enclosingOpt : cr;
+      const target = enclosingOpt && !isNestedRow(enclosingOpt) && !isExcludedOption(enclosingOpt) ? enclosingOpt : cr;
       if (target !== enclosingOpt && isNestedRow(target)) continue;
       if (!seenNodes.has(target)) {
         seenNodes.add(target);
@@ -606,6 +817,290 @@
     return results;
   }
 
+  const BLOCK_TAGS = new Set(['DIV', 'P', 'BR', 'LI', 'TR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER']);
+
+  function isQuotedContainer(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'BLOCKQUOTE') return true;
+    const id = getAttr(el, 'id').toLowerCase();
+    if (id === 'divrplyfwdmsg' || id === 'appendonsend') return true;
+    if (getAttr(el, 'data-is-quoted').toLowerCase() === 'true') return true;
+    const cls = getAttr(el, 'class').toLowerCase();
+    if (cls.includes('gmail_quote')) return true;
+    return false;
+  }
+
+  function collectTextExcludingQuotes(rootEl) {
+    const chunks = [];
+    function pushNewline() {
+      if (chunks.length > 0 && chunks[chunks.length - 1] !== '\n') {
+        chunks.push('\n');
+      }
+    }
+    function walk(node) {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const val = String(node.nodeValue || node.textContent || '').replace(/\u00a0/g, ' ');
+        if (val) chunks.push(val);
+        return;
+      }
+      if (node.nodeType === 1) {
+        if (shouldSkipElement(node) || isQuotedContainer(node)) return;
+        const tag = String(node.tagName || '').toUpperCase();
+        if (tag === 'BR') {
+          pushNewline();
+          return;
+        }
+        const isBlock = BLOCK_TAGS.has(tag);
+        if (isBlock) pushNewline();
+        const children = node.childNodes || [];
+        if (children.length === 0) {
+          const val = String(node.textContent || '').replace(/\u00a0/g, ' ');
+          if (val) chunks.push(val);
+        } else {
+          for (let i = 0; i < children.length; i++) {
+            walk(children[i]);
+          }
+        }
+        if (isBlock) pushNewline();
+      }
+    }
+    walk(rootEl);
+    return chunks
+      .join('')
+      .split('\n')
+      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+  }
+
+  function isInsideNode(node, ancestor) {
+    if (!node || !ancestor) return false;
+    let cur = node;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function splitRecipientString(raw) {
+    const cleaned = String(raw || '').replace(/\u00a0/g, ' ').trim();
+    if (!cleaned) return [];
+    const out = [];
+    let current = '';
+    let inQuotes = false;
+    let angleDepth = 0;
+    for (let i = 0; i < cleaned.length; i++) {
+      const ch = cleaned[i];
+      if (ch === '"') inQuotes = !inQuotes;
+      else if (ch === '<') angleDepth += 1;
+      else if (ch === '>' && angleDepth > 0) angleDepth -= 1;
+      if (!inQuotes && angleDepth === 0 && (ch === ';' || ch === ',')) {
+        const piece = cleanText(current);
+        if (piece) out.push(piece);
+        current = '';
+      } else {
+        current += ch;
+      }
+    }
+    const last = cleanText(current);
+    if (last) out.push(last);
+    // Merge "Last" + "First <email>" if comma split a quoted-free display name? Keep simple: skip bare single tokens only when empty
+    return out;
+  }
+
+  function normalizeRecipientList(items, maxItems = 20) {
+    const out = [];
+    const seen = new Set();
+    for (const item of items) {
+      const cleaned = cleanText(item);
+      if (!cleaned) continue;
+      if (/^(?:to|cc|bcc|show\s+more|and\s+\d+\s+more|\+\d+\s+more|\d+\s+others?)$/i.test(cleaned)) continue;
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(cleaned.slice(0, 140));
+      if (out.length >= maxItems) break;
+    }
+    return out;
+  }
+
+  const UI_ACTION_BTN_RE = /^(?:reply|reply\s+all|forward|more\s+actions?|more|show\s+(?:details|more|less|original|all)|hide\s+details|expand|collapse|delete|archive|flag|unflag|pin|unpin|close|copy|print|translate|react|like|mark\s+as\s+(?:read|unread)|\+\d+\s*(?:others?|more)?|and\s+\d+\s+more)$/i;
+
+  function isUiActionButton(el) {
+    if (!el || el.nodeType !== 1) return true;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'SVG' || tag === 'PATH' || tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT') {
+      return true;
+    }
+    const role = getAttr(el, 'role').toLowerCase();
+    if (role === 'checkbox' || role === 'menuitem' || role === 'toolbar') return true;
+    if (getAttr(el, 'aria-hidden').toLowerCase() === 'true') return true;
+    if (tag === 'BUTTON' || role === 'button') {
+      const txt = cleanText(collectTextWithSpaces(el));
+      const aria = cleanText(getAttr(el, 'aria-label'));
+      if (UI_ACTION_BTN_RE.test(txt) || (aria && UI_ACTION_BTN_RE.test(aria))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function collectRecipientsFromValueNode(valueEl) {
+    const found = [];
+    const pillNodes = queryAll(valueEl, '[role="listitem"], [title*="@"], [aria-label*="@"], button, [role="button"], span, a');
+    const usedNodes = new Set();
+    for (const p of pillNodes) {
+      if (isUiActionButton(p)) continue;
+      if (Array.from(usedNodes).some((anc) => isInsideNode(p, anc))) continue;
+      const title = cleanText(getAttr(p, 'title'));
+      const aria = cleanText(getAttr(p, 'aria-label'));
+      const txt = collectTextWithSpaces(p);
+      const email = sanitizeEmail(`${title} ${aria} ${txt}`);
+      if (email) {
+        const display = cleanText(txt.replace(EMAIL_RE, '').replace(/[<>()]/g, ''));
+        if (display && !display.includes('@') && display.length <= 60) {
+          found.push(`${display} <${email}>`);
+        } else if (title && title.includes('<') && title.includes('@')) {
+          found.push(title);
+        } else {
+          found.push(email);
+        }
+        usedNodes.add(p);
+      } else if (/^you$/i.test(txt) || /^you$/i.test(aria) || /^you$/i.test(title)) {
+        found.push('You');
+        usedNodes.add(p);
+      } else if ((getAttr(p, 'role').toLowerCase() === 'listitem' || String(p.tagName || '').toUpperCase() === 'BUTTON' || getAttr(p, 'role').toLowerCase() === 'button') && txt && txt.length <= 80 && !/^(?:to|cc|bcc):?$/i.test(txt)) {
+        found.push(txt);
+        usedNodes.add(p);
+      }
+    }
+    if (found.length === 0) {
+      const raw = collectTextWithSpaces(valueEl).replace(/^(?:to|cc)\s*:\s*/i, '');
+      found.push(...splitRecipientString(raw));
+    }
+    return normalizeRecipientList(found);
+  }
+
+  function extractHeaderRecipients(container, kind, bodyEl) {
+    if (!container) return [];
+    const label = kind === 'cc' ? 'cc' : 'to';
+    const prefixRe = new RegExp(`^${label}\\s*:\\s*`, 'i');
+    const exactLabelRe = new RegExp(`^${label}\\s*:?$`, 'i');
+    const collected = [];
+
+    const isInvalidNode = (n) => {
+      if (!n) return true;
+      if (bodyEl && (n === bodyEl || isInsideNode(n, bodyEl))) return true;
+      if (isQuotedContainer(n) || getClosest(n, '#divRplyFwdMsg, #appendonsend, blockquote, [aria-label="Message body" i]')) return true;
+      return false;
+    };
+
+    // Strategy 1: aria-label^="To:" / aria-label^="Cc:" (allow recipient chip buttons, skip UI action buttons)
+    const ariaMatches = queryAll(container, `[aria-label^="${kind === 'cc' ? 'Cc' : 'To'}:" i]`);
+    for (const el of ariaMatches) {
+      if (isInvalidNode(el) || isUiActionButton(el)) continue;
+      const aria = cleanText(getAttr(el, 'aria-label'));
+      if (!prefixRe.test(aria)) continue;
+      const rest = aria.replace(prefixRe, '').trim();
+      if (rest) collected.push(...splitRecipientString(rest));
+      const innerRecips = collectRecipientsFromValueNode(el);
+      if (innerRecips.length > 0) collected.push(...innerRecips);
+    }
+
+    // Strategy 2: data-testid recipient wells
+    if (collected.length === 0) {
+      const testIdMatches = queryAll(container, `[data-testid*="${kind === 'cc' ? 'CcRecipient' : 'ToRecipient'}" i]`);
+      for (const el of testIdMatches) {
+        if (isInvalidNode(el)) continue;
+        collected.push(...collectRecipientsFromValueNode(el));
+      }
+    }
+
+    // Strategy 3: labeled header rows (e.g. <div><span>Cc:</span><div><button>You</button>...</div></div>)
+    if (collected.length === 0) {
+      const labelNodes = queryAll(container, 'span, div, th, dt, label');
+      for (const ln of labelNodes) {
+        if (isInvalidNode(ln) || shouldSkipElement(ln)) continue;
+        const ownTxt = cleanText(ln.textContent || '');
+        if (!exactLabelRe.test(ownTxt)) continue;
+        // Skip wrapper divs that also contain child elements with the same text
+        const children = (ln.childNodes || []).filter((c) => c.nodeType === 1);
+        if (children.length > 0) continue;
+        const parent = ln.parentElement;
+        if (!parent || isInvalidNode(parent)) continue;
+        const siblings = (parent.childNodes || []).filter((c) => c.nodeType === 1 && c !== ln);
+        if (siblings.length > 0) {
+          for (const sib of siblings) {
+            if (isInvalidNode(sib)) continue;
+            collected.push(...collectRecipientsFromValueNode(sib));
+          }
+        } else {
+          const parentText = collectTextWithSpaces(parent).replace(prefixRe, '').trim();
+          if (parentText) collected.push(...splitRecipientString(parentText));
+        }
+        if (collected.length > 0) break;
+      }
+    }
+
+    return normalizeRecipientList(collected);
+  }
+
+  function resolvePreliminaryRole(toRecipients, ccRecipients, accountInfo) {
+    const accEmail = sanitizeEmail(accountInfo?.accountEmail || '');
+    const accName = cleanText(accountInfo?.accountName || '').toLowerCase();
+
+    const matchesSelf = (entry) => {
+      const raw = cleanText(entry);
+      const lower = raw.toLowerCase();
+      if (lower === 'you' || /^you\s*\(/i.test(lower)) return true;
+      const e = sanitizeEmail(raw);
+      if (accEmail && e && e === accEmail) return true;
+      if (accEmail && lower.includes(accEmail)) return true;
+      if (accName && accName.length >= 3) {
+        const display = cleanText(raw.replace(/<[^>]*>/g, '').replace(EMAIL_RE, '')).toLowerCase();
+        if (display && display === accName) return true;
+      }
+      return false;
+    };
+
+    if (toRecipients.some(matchesSelf)) return 'to';
+    if (ccRecipients.some(matchesSelf)) return 'cc';
+    return 'unknown';
+  }
+
+  function findLatestMessageRoot(bodyEl, pane, bodySelector) {
+    if (!bodyEl || !pane || bodyEl === pane) return pane || bodyEl;
+    let cur = bodyEl;
+    let highest = bodyEl;
+    let steps = 0;
+    const sel = bodySelector || '[aria-label="Message body" i]';
+    while (cur.parentElement && cur.parentElement !== pane && steps < 25) {
+      const parent = cur.parentElement;
+      const bodyCount = queryAll(parent, sel).length;
+      if (bodyCount > 1) break;
+      highest = parent;
+      cur = parent;
+      steps += 1;
+    }
+    return highest;
+  }
+
+  function containerHasUserReplyMarker(container, bodyText) {
+    if (bodyText && /\byou replied\s+(?:on|to this message)\b/i.test(bodyText)) {
+      return true;
+    }
+    if (!container) return false;
+    const text = cleanText(String(container.innerText || container.textContent || '')).toLowerCase();
+    if (/\byou replied\s+(?:on|to this message)\b/i.test(text)) {
+      return true;
+    }
+    return queryAll(container, '[aria-label*="You replied" i], [title*="You replied" i]').some((n) => !isUiActionButton(n));
+  }
+
   function extractReadingPane(doc) {
     if (!doc) return null;
     const pane =
@@ -619,33 +1114,107 @@
       queryOne(pane, '[role="heading"][aria-level="2"]') ||
       queryOne(pane, '[role="heading"]') ||
       queryOne(pane, 'h1, h2');
-    const bodyEl =
-      queryOne(pane, '[aria-label="Message body" i]') ||
-      queryOne(pane, '[role="document"]') ||
-      pane;
-
     const subject = cleanText(subjectEl ? subjectEl.textContent : '');
-    const rawBody = bodyEl ? String(bodyEl.innerText || bodyEl.textContent || '') : '';
-    const bodyExcerpt = cleanText(rawBody).slice(0, 1500);
-    if (!bodyExcerpt || bodyExcerpt.length < 20) return null;
 
-    // Detect if reading pane shows that the user already replied (check rawBody and full pane since block textContent can concatenate without spaces)
-    const paneText = cleanText(String(pane.innerText || pane.textContent || '')).toLowerCase();
-    const userReplied = /\byou replied\s+(?:on|to this message)\b/i.test(bodyExcerpt) ||
-      /you replied\s+(?:on|to this message)\b/i.test(paneText) ||
-      Boolean(queryOne(pane, '[aria-label*="You replied" i], [title*="You replied" i]'));
-
-    // Try to determine convId of the currently selected row
+    // Try to determine convId & preview snippet of the currently selected row
     const selectedRow =
       queryOne(doc, '[data-convid][aria-selected="true"]') ||
-      queryOne(doc, '[role="option"][aria-selected="true"][data-convid]');
+      queryOne(doc, '[role="option"][aria-selected="true"][data-convid]') ||
+      queryOne(doc, '[role="listbox"] [role="option"][aria-selected="true"]');
     const convId = selectedRow ? cleanText(getAttr(selectedRow, 'data-convid')) : '';
+    const selectedPreview = selectedRow ? cleanText((parseRow(selectedRow) || {}).preview || '') : '';
+
+    // Find ALL message body elements and pick the latest message
+    let bodySelector = '[aria-label="Message body" i]';
+    let bodyEls = queryAll(pane, bodySelector);
+    if (bodyEls.length === 0) {
+      bodySelector = '[role="document"]';
+      bodyEls = queryAll(pane, bodySelector);
+    }
+    let bodyEl = pane;
+    let selectedIdx = 0;
+    if (bodyEls.length === 1) {
+      bodyEl = bodyEls[0];
+      selectedIdx = 0;
+    } else if (bodyEls.length > 1) {
+      const normSnippet = selectedPreview.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 40);
+      let matchedIdx = -1;
+      if (normSnippet.length >= 15) {
+        for (let i = bodyEls.length - 1; i >= 0; i--) {
+          const candidateNorm = cleanText(String(bodyEls[i].innerText || bodyEls[i].textContent || ''))
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim();
+          if (candidateNorm.includes(normSnippet)) {
+            matchedIdx = i;
+            break;
+          }
+        }
+      }
+      selectedIdx = matchedIdx !== -1 ? matchedIdx : (bodyEls.length - 1);
+      bodyEl = bodyEls[selectedIdx];
+    }
+
+    const rawBody = bodyEl ? String(bodyEl.innerText || bodyEl.textContent || '') : '';
+    const bodyExcerpt = cleanText(rawBody).slice(0, 1500);
+    const latestBodyExcerpt = collectTextExcludingQuotes(bodyEl).slice(0, 1500);
+
+    // Climb up to 25 ancestors to find the full container holding strictly this 1 message
+    const latestMsgRoot = bodyEls.length > 0 ? findLatestMessageRoot(bodyEl, pane, bodySelector) : pane;
+    let toRecipients = extractHeaderRecipients(latestMsgRoot, 'to', bodyEl);
+    let ccRecipients = extractHeaderRecipients(latestMsgRoot, 'cc', bodyEl);
+    if (bodyEls.length <= 1 && toRecipients.length === 0 && ccRecipients.length === 0 && latestMsgRoot !== pane) {
+      toRecipients = extractHeaderRecipients(pane, 'to', bodyEl);
+      ccRecipients = extractHeaderRecipients(pane, 'cc', bodyEl);
+    }
+
+    const accountInfo = detectAccountInfo(doc);
+    const recipientRole = resolvePreliminaryRole(toRecipients, ccRecipients, accountInfo);
+
+    // Scope userReplied STRICTLY to the latest message container so earlier replies don't poison new unread replies
+    const userReplied = containerHasUserReplyMarker(latestMsgRoot, bodyExcerpt);
+    let threadHasUserReply = userReplied;
+    if (!threadHasUserReply && bodyEls.length > 1) {
+      for (let i = 0; i < bodyEls.length; i++) {
+        if (i === selectedIdx) continue;
+        const otherRoot = findLatestMessageRoot(bodyEls[i], pane, bodySelector);
+        const otherText = cleanText(String(bodyEls[i].innerText || bodyEls[i].textContent || ''));
+        if (containerHasUserReplyMarker(otherRoot, otherText)) {
+          threadHasUserReply = true;
+          break;
+        }
+      }
+    }
+
+    // Build compact prior-turn background context from immediately adjacent earlier messages
+    let threadContext = '';
+    if (bodyEls.length > 1) {
+      const priorEls = selectedIdx > 0
+        ? bodyEls.slice(Math.max(0, selectedIdx - 2), selectedIdx)
+        : bodyEls.slice(1, 3);
+      const chunks = [];
+      for (const el of priorEls) {
+        const snippet = collectTextExcludingQuotes(el).replace(/\s+/g, ' ').trim().slice(0, 280);
+        if (snippet) chunks.push(snippet);
+      }
+      threadContext = chunks.join('\n---\n').slice(0, 600);
+    }
+
+    if ((!bodyExcerpt || bodyExcerpt.length < 20) && toRecipients.length === 0 && ccRecipients.length === 0 && !userReplied) {
+      return null;
+    }
 
     return {
       convId,
       subject,
       bodyExcerpt,
+      latestBodyExcerpt,
+      toRecipients,
+      ccRecipients,
+      recipientRole,
       userReplied,
+      threadHasUserReply,
+      threadContext,
     };
   }
 

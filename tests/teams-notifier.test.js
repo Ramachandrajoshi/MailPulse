@@ -161,3 +161,49 @@ test('sendTeamsNotification handles HTTP 202 Accepted (empty body) and errors gr
   );
   assert.equal(badUrlRes.ok, false);
 });
+
+test('Teams notifier excludes passive-loop emails unless boosted/flagged/all_work and never mislabels FYI as NEEDS REPLY', () => {
+  const t0 = 1_700_000_000_000;
+  const cfg = {
+    teams: {
+      enabled: true,
+      webhookUrl: 'https://prod.logic.azure.com/hook',
+      minPriority: 'needs_reply',
+      repeatReminders: false,
+      enabledAt: t0,
+    },
+  };
+  const passiveCc = {
+    id: 'p1::cc1',
+    status: 'active',
+    isNoise: false,
+    isPassiveLoop: true,
+    recipientRole: 'cc',
+    involvement: 'cc_fyi',
+    unread: true,
+    replied: false,
+    priority: 'normal',
+    needsReply: false,
+    isNewArrival: false,
+    receivedAt: t0 + 1000,
+    threadFingerprint: 'fp-cc',
+  };
+
+  assert.deepEqual(shouldNotifyTeams(passiveCc, cfg, t0 + 2000), { send: false, reason: 'passive_loop' });
+  assert.equal(shouldNotifyTeams({ ...passiveCc, flagged: true }, cfg, t0 + 2000).send, true);
+  assert.equal(shouldNotifyTeams({ ...passiveCc, boosted: true }, cfg, t0 + 2000).send, true);
+
+  const allWorkCfg = { ...cfg, teams: { ...cfg.teams, minPriority: 'all_work' } };
+  assert.equal(shouldNotifyTeams(passiveCc, allWorkCfg, t0 + 2000).send, true);
+
+  // Header labels must never say NEEDS REPLY when needsReply is false
+  const critFyiCard = buildTeamsPayload({ ...passiveCc, priority: 'critical', needsReply: false }, 'adaptive_card');
+  assert.ok(critFyiCard.attachments[0].content.body[0].text.includes('URGENT · FYI'));
+
+  const highFyiCard = buildTeamsPayload({ ...passiveCc, priority: 'high', needsReply: false }, 'adaptive_card');
+  assert.ok(highFyiCard.attachments[0].content.body[0].text.includes('IMPORTANT FYI'));
+  assert.ok(!highFyiCard.attachments[0].content.body[0].text.includes('NEEDS REPLY'));
+
+  const ccFyiCard = buildTeamsPayload(passiveCc, 'adaptive_card');
+  assert.ok(ccFyiCard.attachments[0].content.body[0].text.includes('CC · FYI'));
+});

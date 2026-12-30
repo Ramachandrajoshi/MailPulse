@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { atomicWriteJson, DEFAULT_DATA_DIR } = require('./config');
 const { analyzeEmailLocal, buildUrgencyReason, TRIAGE_VERSION } = require('./summarizer');
+const { sanitizeAccountEmail } = require('./addressing');
 const { evaluateReminders } = require('./reminder-engine');
 const { getLocalDateKey, getPreviousDateKey, computeGoalScorecard, evaluateGoalReminder } = require('./goals');
 const {
@@ -30,7 +31,34 @@ function computeContentFingerprint(msg) {
   const preview = String(msg.preview || '').trim();
   const timeText = String(msg.timeText || '').trim();
   const bodyLen = String(msg.bodyExcerpt || '').trim().length;
-  return sha1Short(`${preview}|${timeText}|${bodyLen > 0 ? Math.min(bodyLen, 200) : 0}`);
+  const role = msg.recipientRole && msg.recipientRole !== 'unknown' ? msg.recipientRole : '';
+  return sha1Short(`${preview}|${timeText}|${bodyLen > 0 ? Math.min(bodyLen, 200) : 0}${role ? `|${role}` : ''}`);
+}
+
+function normalizeRecipients(input) {
+  if (!Array.isArray(input)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of input) {
+    const cleaned = String(item || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function sameStringArray(a, b) {
+  const arrA = Array.isArray(a) ? a : [];
+  const arrB = Array.isArray(b) ? b : [];
+  if (arrA.length !== arrB.length) return false;
+  for (let i = 0; i < arrA.length; i++) {
+    if (arrA[i] !== arrB[i]) return false;
+  }
+  return true;
 }
 
 function computeThreadFingerprint(msg) {
@@ -39,11 +67,96 @@ function computeThreadFingerprint(msg) {
   return sha1Short(`${preview}|${timeText}`);
 }
 
+function pushThreadHistory(history, turn) {
+  const list = Array.isArray(history) ? history.filter((t) => t && typeof t === 'object').slice(-3) : [];
+  const preview = String(turn?.preview || '').trim().slice(0, 260);
+  const summary = String(turn?.summary || '').trim().slice(0, 180);
+  if (!preview && !summary) return list;
+  const last = list[list.length - 1];
+  if (last && last.preview === preview) return list;
+  list.push({
+    sender: String(turn.sender || 'Unknown').trim().slice(0, 80),
+    preview,
+    summary,
+    timeText: String(turn.timeText || '').trim().slice(0, 48),
+    at: Number.isFinite(turn.at) ? turn.at : Date.now(),
+  });
+  return list.slice(-3);
+}
+
+function isGhostRecord(email) {
+  if (!email || typeof email !== 'object') return false;
+  const convId = String(email.convId || '');
+  if (!convId.startsWith('fp_')) return false;
+  const subj = String(email.subject || '').trim();
+  return (
+    !String(email.bodyExcerpt || '').trim() &&
+    !String(email.preview || '').trim() &&
+    !String(email.timeText || '').trim() &&
+    (!subj || subj === '(No subject)')
+  );
+}
+
+const MAX_FILTERED_SNAPSHOT = 60;
+
+function projectEmailForSnapshot(e) {
+  if (!e || typeof e !== 'object') return e;
+  return {
+    id: e.id,
+    profileId: e.profileId,
+    profileName: e.profileName,
+    profileColor: e.profileColor,
+    accountEmail: e.accountEmail,
+    convId: e.convId,
+    sender: e.sender,
+    senderEmail: e.senderEmail,
+    subject: e.subject,
+    summary: e.summary,
+    actionTag: e.actionTag,
+    importanceScore: e.importanceScore,
+    priority: e.priority,
+    needsReply: e.needsReply,
+    reasons: e.reasons,
+    urgencyReason: e.urgencyReason,
+    summarySource: e.summarySource,
+    isNoise: e.isNoise,
+    noiseReason: e.noiseReason,
+    categories: e.categories,
+    status: e.status,
+    boosted: e.boosted,
+    unread: e.unread,
+    replied: e.replied,
+    flagged: e.flagged,
+    highImportance: e.highImportance,
+    mentioned: e.mentioned,
+    hasAttachments: e.hasAttachments,
+    recipientRole: e.recipientRole || 'unknown',
+    isPrimaryTo: Boolean(e.isPrimaryTo),
+    userParticipatedInThread: Boolean(e.userParticipatedInThread),
+    involvement: e.involvement || '',
+    isPassiveLoop: Boolean(e.isPassiveLoop),
+    snoozedUntil: e.snoozedUntil,
+    firstSeenAt: e.firstSeenAt,
+    lastSeenAt: e.lastSeenAt,
+    lastUpdatedAt: e.lastUpdatedAt,
+    receivedAt: e.receivedAt,
+    hasExactTime: e.hasExactTime,
+    receivedDisplay: e.receivedDisplay,
+    timeText: e.timeText,
+    waitingMinutes: e.waitingMinutes,
+    isNewArrival: e.isNewArrival,
+    lastRemindedAt: e.lastRemindedAt,
+    reminderIntervalMinutes: e.reminderIntervalMinutes,
+    isFirstReminder: e.isFirstReminder,
+    contentFingerprint: e.contentFingerprint,
+  };
+}
+
 class MailPulseStore {
   constructor(dataDir = DEFAULT_DATA_DIR, options = {}) {
     this.dataDir = dataDir;
     this.statePath = path.join(dataDir, 'state.json');
-    this.saveDebounceMs = options.saveDebounceMs ?? 250;
+    this.saveDebounceMs = options.saveDebounceMs ?? 1000;
     this._saveTimer = null;
     this.state = {
       version: 1,
@@ -117,7 +230,7 @@ class MailPulseStore {
       this._saveTimer = null;
     }
     try {
-      atomicWriteJson(this.statePath, this.state);
+      atomicWriteJson(this.statePath, this.state, { compact: true });
     } catch (err) {
       // Keep running in memory; caller logs if needed
       console.error('[MailPulse Store] Failed to persist state:', err.message);
@@ -153,7 +266,8 @@ class MailPulseStore {
       profileId,
       name: String(profileMeta.name || prevProfile.name || 'Outlook Profile').trim().slice(0, 40),
       color: /^#[0-9a-f]{6}$/i.test(profileMeta.color || '') ? profileMeta.color : (prevProfile.color || '#6366f1'),
-      accountEmail: String(profileMeta.accountEmail || prevProfile.accountEmail || '').trim().slice(0, 120),
+      accountEmail: sanitizeAccountEmail(profileMeta.accountEmail || '') || sanitizeAccountEmail(prevProfile.accountEmail || ''),
+      accountName: String(profileMeta.accountName || prevProfile.accountName || '').trim().slice(0, 80),
       host: String(profileMeta.host || prevProfile.host || '').trim().slice(0, 120),
       folder: folder || prevProfile.folder || '',
       watchingInbox,
@@ -169,6 +283,7 @@ class MailPulseStore {
       prevProfile.name !== nextProfile.name ||
       prevProfile.color !== nextProfile.color ||
       prevProfile.accountEmail !== nextProfile.accountEmail ||
+      prevProfile.accountName !== nextProfile.accountName ||
       prevProfile.host !== nextProfile.host ||
       prevProfile.folder !== nextProfile.folder ||
       prevProfile.watchingInbox !== nextProfile.watchingInbox ||
@@ -183,11 +298,29 @@ class MailPulseStore {
     const maxEmailAgeHours = config?.maxEmailAgeHours ?? 24;
     const ignoreReadEmails = config?.ignoreReadEmails !== false;
 
-    // Apply reading pane excerpt (and userReplied signal) to matching message if present
+    // Apply reading pane excerpt, To/Cc recipients, latest body, threadContext, and scoped userReplied signal
+    let rpConfirmedLatestReplyConvId = '';
+    let rpConfirmedLatestReplySubject = '';
     if (readingPane) {
       const rpConvId = readingPane.convId ? String(readingPane.convId).trim() : '';
       const rpSubject = String(readingPane.subject || '').trim().toLowerCase();
-      if (readingPane.bodyExcerpt || readingPane.userReplied) {
+      const rpTo = normalizeRecipients(readingPane.toRecipients);
+      const rpCc = normalizeRecipients(readingPane.ccRecipients);
+      const rpLatest = String(readingPane.latestBodyExcerpt || '').trim().slice(0, 1500);
+      const rpThreadContext = String(readingPane.threadContext || '').trim().slice(0, 600);
+      const rpThreadHasUserReply = Boolean(readingPane.threadHasUserReply);
+      const rpRole = String(readingPane.recipientRole || '').toLowerCase().trim();
+      const validRpRole = rpRole === 'to' || rpRole === 'cc' || rpRole === 'bcc';
+      if (readingPane.userReplied) {
+        rpConfirmedLatestReplyConvId = rpConvId;
+        rpConfirmedLatestReplySubject = rpSubject;
+      }
+      const hasRpData = Boolean(
+        readingPane.bodyExcerpt || rpLatest || rpThreadContext || rpTo.length > 0 || rpCc.length > 0 ||
+        validRpRole || readingPane.userReplied || rpThreadHasUserReply
+      );
+
+      if (hasRpData) {
         for (const msg of messages) {
           if (!msg || typeof msg !== 'object') continue;
           const msgConvId = String(msg.convId || '').trim();
@@ -196,8 +329,20 @@ class MailPulseStore {
             if (readingPane.bodyExcerpt && (!msg.bodyExcerpt || msg.bodyExcerpt.length < readingPane.bodyExcerpt.length)) {
               msg.bodyExcerpt = String(readingPane.bodyExcerpt).slice(0, 1500);
             }
+            if (rpLatest) {
+              msg.latestBodyExcerpt = rpLatest;
+            }
+            if (rpThreadContext) {
+              msg.threadContext = rpThreadContext;
+            }
+            if (rpTo.length > 0) msg.toRecipients = rpTo;
+            if (rpCc.length > 0) msg.ccRecipients = rpCc;
+            if (validRpRole) msg.recipientRole = rpRole;
             if (readingPane.userReplied) {
               msg.replied = true;
+              msg.userParticipatedInThread = true;
+            } else if (rpThreadHasUserReply) {
+              msg.userParticipatedInThread = true;
             }
           }
         }
@@ -209,6 +354,9 @@ class MailPulseStore {
         if (existing) {
           if (readingPane.userReplied && existing.status === 'active') {
             existing.replied = true;
+            existing.userParticipatedInThread = true;
+            existing.repliedThreadFingerprint = existing.threadFingerprint || '';
+            existing.staleRepliedFingerprint = '';
             existing.status = 'done';
             existing.needsReply = false;
             existing.snoozedUntil = null;
@@ -222,25 +370,64 @@ class MailPulseStore {
             existing.lastUpdatedAt = now;
             this._autoCompleteLinkedGoals(directId, now);
             changed = true;
-          } else if (readingPane.bodyExcerpt && (!existing.bodyExcerpt || existing.bodyExcerpt.length < readingPane.bodyExcerpt.length)) {
-            existing.bodyExcerpt = String(readingPane.bodyExcerpt).slice(0, 1500);
-            existing.contentFingerprint = computeContentFingerprint(existing);
-            const local = analyzeEmailLocal(existing, config);
-            Object.assign(existing, {
-              summary: local.summary,
-              actionTag: local.actionTag,
-              importanceScore: local.importanceScore,
-              priority: local.priority,
-              needsReply: local.needsReply,
-              reasons: local.reasons,
-              urgencyReason: local.urgencyReason,
-              summarySource: 'local',
-              lastUpdatedAt: now,
-            });
-            changed = true;
-            const skipLlm = existing.replied || (!existing.unread && ignoreReadEmails && !existing.boosted) || (!existing.boosted && isEmailTooOld(existing, maxEmailAgeHours, now)) || local.isNoise;
-            if (!skipLlm) {
-              llmCandidates.push({ email: { ...existing }, localResult: local });
+          } else {
+            const rpBodyExpanded = Boolean(readingPane.bodyExcerpt && (!existing.bodyExcerpt || existing.bodyExcerpt.length < readingPane.bodyExcerpt.length));
+            const rpLatestChanged = Boolean(rpLatest && rpLatest !== (existing.latestBodyExcerpt || ''));
+            const rpContextChanged = Boolean(rpThreadContext && rpThreadContext !== (existing.threadContext || ''));
+            const rpToChanged = Boolean(rpTo.length > 0 && !sameStringArray(existing.toRecipients, rpTo));
+            const rpCcChanged = Boolean(rpCc.length > 0 && !sameStringArray(existing.ccRecipients, rpCc));
+            const rpRoleChanged = Boolean(validRpRole && existing.recipientRole !== rpRole);
+            const rpParticipationChanged = Boolean(rpThreadHasUserReply && !existing.userParticipatedInThread);
+
+            if (rpBodyExpanded || rpLatestChanged || rpContextChanged || rpToChanged || rpCcChanged || rpRoleChanged || rpParticipationChanged) {
+              if (rpBodyExpanded) existing.bodyExcerpt = String(readingPane.bodyExcerpt).slice(0, 1500);
+              if (rpLatestChanged) existing.latestBodyExcerpt = rpLatest;
+              if (rpContextChanged) existing.threadContext = rpThreadContext;
+              if (rpToChanged) existing.toRecipients = rpTo;
+              if (rpCcChanged) existing.ccRecipients = rpCc;
+              if (rpRoleChanged) existing.recipientRole = rpRole;
+              if (rpParticipationChanged) existing.userParticipatedInThread = true;
+              existing.accountEmail = nextProfile.accountEmail;
+              existing.accountName = nextProfile.accountName;
+              existing.contentFingerprint = computeContentFingerprint(existing);
+
+              const local = analyzeEmailLocal(existing, config);
+              Object.assign(existing, {
+                summary: local.summary,
+                actionTag: local.actionTag,
+                importanceScore: local.importanceScore,
+                priority: local.priority,
+                needsReply: local.needsReply,
+                reasons: local.reasons,
+                urgencyReason: local.urgencyReason,
+                summarySource: 'local',
+                isNoise: Boolean(local.isNoise && !existing.boosted),
+                noiseReason: local.isNoise ? (local.noiseReason || '') : '',
+                recipientRole: local.recipientRole,
+                toPosition: Number.isInteger(local.toPosition) ? local.toPosition : -1,
+                isPrimaryTo: Boolean(local.isPrimaryTo),
+                involvement: local.involvement,
+                isPassiveLoop: Boolean(local.isPassiveLoop),
+                userMentioned: Boolean(local.userMentioned),
+                addressedNames: Array.isArray(local.addressedNames) ? local.addressedNames : [],
+                triageVersion: local.triageVersion || TRIAGE_VERSION,
+                lastUpdatedAt: now,
+              });
+              if (local.isPassiveLoop && !existing.flagged && !existing.boosted) {
+                existing.isNewArrival = false;
+                existing.newArrivalAcked = true;
+                existing.pendingLlmTriage = false;
+              }
+              changed = true;
+              const skipLlm =
+                existing.replied ||
+                (!existing.unread && ignoreReadEmails && !existing.boosted) ||
+                (!existing.boosted && isEmailTooOld(existing, maxEmailAgeHours, now)) ||
+                local.isNoise ||
+                (local.isPassiveLoop && local.mentionStrength !== 'weak' && !existing.flagged && !existing.boosted);
+              if (!skipLlm) {
+                llmCandidates.push({ email: { ...existing }, localResult: local });
+              }
             }
           }
         }
@@ -257,16 +444,41 @@ class MailPulseStore {
 
         const id = `${profileId}::${convId}`;
         const existing = this.state.emails[id];
-        const bodyExcerpt = String(raw.bodyExcerpt || existing?.bodyExcerpt || '').trim().slice(0, 1500);
+        const rawPreview = String(raw.preview || '').trim().slice(0, 400);
+        const previewChangedEarly = Boolean(existing && existing.preview !== rawPreview);
+        const rawBody = String(raw.bodyExcerpt || '').trim().slice(0, 1500);
+        const bodyExcerpt = rawBody || (previewChangedEarly ? '' : String(existing?.bodyExcerpt || '').trim().slice(0, 1500));
+        const rawLatest = String(raw.latestBodyExcerpt || '').trim().slice(0, 1500);
+        const latestBodyExcerpt = rawLatest || (previewChangedEarly ? '' : String(existing?.latestBodyExcerpt || '').trim().slice(0, 1500));
+        const rawThreadContext = String(raw.threadContext || '').trim().slice(0, 600);
+        const threadContext = rawThreadContext || String(existing?.threadContext || '').trim().slice(0, 600);
+        const rawTo = normalizeRecipients(raw.toRecipients);
+        const rawCc = normalizeRecipients(raw.ccRecipients);
+        const toRecipients = rawTo.length > 0 ? rawTo : normalizeRecipients(existing?.toRecipients);
+        const ccRecipients = rawCc.length > 0 ? rawCc : normalizeRecipients(existing?.ccRecipients);
+        const rawRole = String(raw.recipientRole || '').toLowerCase().trim();
+        const existingRole = String(existing?.recipientRole || '').toLowerCase().trim();
+        const hasFreshRpRecipients = rawTo.length > 0 || rawCc.length > 0;
+        let recipientRole = 'unknown';
+        if (rawRole === 'to' || rawRole === 'cc' || rawRole === 'bcc') {
+          recipientRole = (!hasFreshRpRecipients && rawRole === 'cc' && existingRole === 'to') ? 'to' : rawRole;
+        } else if (existingRole === 'to' || existingRole === 'cc' || existingRole === 'bcc' || existingRole === 'dl') {
+          recipientRole = existingRole;
+        }
         const timeText = String(raw.timeText || existing?.timeText || '').trim().slice(0, 48);
         const timeTitle = String(raw.timeTitle || existing?.timeTitle || '').trim().slice(0, 80);
 
         const normalized = {
           sender: String(raw.sender || existing?.sender || 'Unknown sender').trim().slice(0, 120),
-          senderEmail: String(raw.senderEmail || existing?.senderEmail || '').trim().toLowerCase().slice(0, 160),
+          senderEmail: sanitizeAccountEmail(raw.senderEmail || '') || String(raw.senderEmail || existing?.senderEmail || '').trim().toLowerCase().slice(0, 160),
           subject: String(raw.subject || existing?.subject || '(No subject)').trim().slice(0, 240),
-          preview: String(raw.preview || '').trim().slice(0, 400),
+          preview: rawPreview,
           bodyExcerpt,
+          latestBodyExcerpt,
+          threadContext,
+          toRecipients,
+          ccRecipients,
+          recipientRole,
           timeText,
           timeTitle,
           categories: Array.isArray(raw.categories)
@@ -278,6 +490,7 @@ class MailPulseStore {
           mentioned: Boolean(raw.mentioned),
           hasAttachments: Boolean(raw.hasAttachments),
           replied: Boolean(raw.replied),
+          userParticipatedInThread: Boolean(existing?.userParticipatedInThread || raw.userParticipatedInThread),
         };
 
         const parsedTime = parseReceivedTime(normalized.timeText, now, {
@@ -318,7 +531,14 @@ class MailPulseStore {
           : (rowIdx < 3);
 
         if (!existing) {
-          const emailWithTime = { ...normalized, receivedAt, hasExactTime, receivedDisplay };
+          const emailWithTime = {
+            ...normalized,
+            accountEmail: nextProfile.accountEmail,
+            accountName: nextProfile.accountName,
+            receivedAt,
+            hasExactTime,
+            receivedDisplay,
+          };
           const local = analyzeEmailLocal(emailWithTime, config);
 
           if (normalized.replied) {
@@ -328,8 +548,20 @@ class MailPulseStore {
               profileName: nextProfile.name,
               profileColor: nextProfile.color,
               accountEmail: nextProfile.accountEmail,
+              accountName: nextProfile.accountName,
               convId,
               ...emailWithTime,
+              recipientRole: local.recipientRole,
+              toPosition: Number.isInteger(local.toPosition) ? local.toPosition : -1,
+              isPrimaryTo: Boolean(local.isPrimaryTo),
+              userParticipatedInThread: true,
+              repliedThreadFingerprint: threadFingerprint,
+              staleRepliedFingerprint: '',
+              threadHistory: [],
+              involvement: local.involvement,
+              isPassiveLoop: Boolean(local.isPassiveLoop),
+              userMentioned: Boolean(local.userMentioned),
+              addressedNames: Array.isArray(local.addressedNames) ? local.addressedNames : [],
               summary: local.summary,
               actionTag: 'Replied',
               importanceScore: local.importanceScore,
@@ -363,9 +595,12 @@ class MailPulseStore {
             continue;
           }
 
+          const isPassiveDemoted = Boolean(local.isPassiveLoop && !normalized.flagged);
+          const skipLlmForPassive = Boolean(isPassiveDemoted && local.mentionStrength !== 'weak');
           const skipProcessing = isTooOld || ignoreRead || Boolean(local.isNoise);
           const willUseLlm = Boolean(
             !skipProcessing &&
+            !skipLlmForPassive &&
             onNeedsLlm &&
             config.summarizer?.provider &&
             config.summarizer.provider !== 'local' &&
@@ -375,6 +610,7 @@ class MailPulseStore {
             hadBaselineSync &&
             hadFolderBaseline &&
             !skipProcessing &&
+            !isPassiveDemoted &&
             normalized.unread &&
             !normalized.replied &&
             (!local.isAutomated || normalized.flagged) &&
@@ -387,8 +623,20 @@ class MailPulseStore {
             profileName: nextProfile.name,
             profileColor: nextProfile.color,
             accountEmail: nextProfile.accountEmail,
+            accountName: nextProfile.accountName,
             convId,
             ...emailWithTime,
+            recipientRole: local.recipientRole,
+            toPosition: Number.isInteger(local.toPosition) ? local.toPosition : -1,
+            isPrimaryTo: Boolean(local.isPrimaryTo),
+            userParticipatedInThread: Boolean(local.userParticipatedInThread),
+            repliedThreadFingerprint: '',
+            staleRepliedFingerprint: '',
+            threadHistory: [],
+            involvement: local.involvement,
+            isPassiveLoop: Boolean(local.isPassiveLoop),
+            userMentioned: Boolean(local.userMentioned),
+            addressedNames: Array.isArray(local.addressedNames) ? local.addressedNames : [],
             summary: local.summary,
             actionTag: local.actionTag,
             importanceScore: local.importanceScore,
@@ -417,10 +665,68 @@ class MailPulseStore {
           };
           this.state.emails[id] = record;
           changed = true;
-          if (!skipProcessing) {
+          if (!skipProcessing && !skipLlmForPassive) {
             llmCandidates.push({ email: { ...record }, localResult: local });
           }
           continue;
+        }
+
+        const bodyExpanded = normalized.bodyExcerpt.length > (existing.bodyExcerpt || '').length + 20;
+        const addressingChanged =
+          existing.recipientRole !== normalized.recipientRole ||
+          (existing.latestBodyExcerpt || '') !== normalized.latestBodyExcerpt ||
+          (existing.threadContext || '') !== normalized.threadContext ||
+          Boolean(existing.userParticipatedInThread) !== Boolean(normalized.userParticipatedInThread) ||
+          !sameStringArray(existing.toRecipients, normalized.toRecipients) ||
+          !sameStringArray(existing.ccRecipients, normalized.ccRecipients);
+        const previewChanged = existing.preview !== normalized.preview;
+        const timeJumpedForward = Number.isFinite(receivedAt) && Number.isFinite(existing.receivedAt) && (receivedAt - existing.receivedAt > 2 * 60000);
+        const threadChanged = previewChanged || timeJumpedForward;
+        const newTurnAfterReply = Boolean(existing.repliedThreadFingerprint && existing.repliedThreadFingerprint !== threadFingerprint);
+        const contentChanged = existing.contentFingerprint !== contentFingerprint;
+        const timeMetaChanged = existing.receivedAt !== receivedAt || existing.receivedDisplay !== receivedDisplay || existing.timeTitle !== normalized.timeTitle;
+
+        const rpConfirmedLatestUserReply = Boolean(
+          (rpConfirmedLatestReplyConvId && rpConfirmedLatestReplyConvId === convId) ||
+          (!rpConfirmedLatestReplyConvId && rpConfirmedLatestReplySubject && rpConfirmedLatestReplySubject === normalized.subject.toLowerCase())
+        );
+
+        // Stale conversation-level replied icon recovery:
+        // Outlook keeps the "replied" icon on a conversation row even after a new unread reply arrives!
+        const isNewUnreadTurn = Boolean(normalized.unread && (threadChanged || newTurnAfterReply));
+        let clearedStaleReplied = false;
+        if (isNewUnreadTurn) {
+          if (existing.replied || normalized.replied || existing.resolvedBy === 'replied') {
+            existing.userParticipatedInThread = true;
+            normalized.userParticipatedInThread = true;
+          }
+          if (normalized.replied && !rpConfirmedLatestUserReply) {
+            normalized.replied = false;
+            existing.staleRepliedFingerprint = threadFingerprint;
+            clearedStaleReplied = true;
+          }
+          if (previewChanged) {
+            existing.threadHistory = pushThreadHistory(existing.threadHistory, {
+              sender: existing.sender,
+              preview: existing.preview,
+              summary: existing.summary,
+              timeText: existing.timeText,
+              at: existing.receivedAt || existing.lastUpdatedAt,
+            });
+          }
+        } else if (
+          normalized.replied &&
+          existing.staleRepliedFingerprint === threadFingerprint &&
+          !rpConfirmedLatestUserReply
+        ) {
+          // Outlook's stale conversation-level replied icon persists across subsequent polls
+          // (both while still unread and after reading) until the user actually replies to this turn.
+          normalized.replied = false;
+        } else if (normalized.replied && (!existing.replied || rpConfirmedLatestUserReply)) {
+          existing.repliedThreadFingerprint = threadFingerprint;
+          existing.userParticipatedInThread = true;
+          normalized.userParticipatedInThread = true;
+          existing.staleRepliedFingerprint = '';
         }
 
         const flagsChanged =
@@ -431,13 +737,6 @@ class MailPulseStore {
           existing.replied !== normalized.replied ||
           existing.hasAttachments !== normalized.hasAttachments;
 
-        const bodyExpanded = normalized.bodyExcerpt.length > (existing.bodyExcerpt || '').length + 20;
-        const previewChanged = existing.preview !== normalized.preview;
-        const timeJumpedForward = Number.isFinite(receivedAt) && Number.isFinite(existing.receivedAt) && (receivedAt - existing.receivedAt > 2 * 60000);
-        const threadChanged = previewChanged || timeJumpedForward;
-        const contentChanged = existing.contentFingerprint !== contentFingerprint;
-        const timeMetaChanged = existing.receivedAt !== receivedAt || existing.receivedDisplay !== receivedDisplay || existing.timeTitle !== normalized.timeTitle;
-
         // Auto-reopen resolved/dismissed thread when a new unread reply arrives (if not too old)
         let reopened = false;
         if (
@@ -445,7 +744,7 @@ class MailPulseStore {
           normalized.unread &&
           !normalized.replied &&
           !isTooOld &&
-          (threadChanged || (!existing.unread && existing.resolvedBy !== 'replied'))
+          (threadChanged || newTurnAfterReply || (!existing.unread && existing.resolvedBy !== 'replied'))
         ) {
           existing.status = 'active';
           existing.snoozedUntil = null;
@@ -456,23 +755,37 @@ class MailPulseStore {
           changed = true;
         }
 
-        // Flag a new unread reply on an existing thread as a new arrival (after baseline sync for this folder)
-        const replyArrived = Boolean(
+        // Pre-compute involvement when a new reply arrives so passive-loop replies don't trigger arrival toasts
+        const replyArrivedRaw = Boolean(
           hadBaselineSync &&
           hadFolderBaseline &&
           normalized.unread &&
           !normalized.replied &&
           !isTooOld &&
-          threadChanged &&
+          (threadChanged || newTurnAfterReply) &&
           isFreshArrival
         );
-        if (replyArrived) {
-          existing.isNewArrival = true;
-          existing.newArrivalAcked = false;
-          existing.teamsNotifiedAt = null;
-          existing.firstSeenAt = now;
-          newArrivalCount += 1;
-          changed = true;
+        if (replyArrivedRaw) {
+          const replyLocal = analyzeEmailLocal({
+            ...existing,
+            ...normalized,
+            accountEmail: nextProfile.accountEmail,
+            accountName: nextProfile.accountName,
+            threadHistory: existing.threadHistory || [],
+          }, config);
+          if (!(replyLocal.isPassiveLoop && !normalized.flagged && !existing.boosted) && !replyLocal.isNoise) {
+            existing.isNewArrival = true;
+            existing.newArrivalAcked = false;
+            existing.lastRemindedAt = null;
+            existing.teamsNotifiedAt = null;
+            existing.firstSeenAt = now;
+            newArrivalCount += 1;
+            changed = true;
+          } else {
+            existing.isNewArrival = false;
+            existing.newArrivalAcked = true;
+            changed = true;
+          }
         }
 
         // Reading an email in Edge clears any stale "New Email" arrival alert
@@ -494,6 +807,8 @@ class MailPulseStore {
           existing.isNewArrival = false;
           existing.newArrivalAcked = true;
           existing.pendingLlmTriage = false;
+          existing.repliedThreadFingerprint = threadFingerprint;
+          existing.userParticipatedInThread = true;
           if (newlyReplied) {
             existing.resolvedAt = now;
           }
@@ -508,11 +823,13 @@ class MailPulseStore {
         if (
           existing.profileName !== nextProfile.name ||
           existing.profileColor !== nextProfile.color ||
-          existing.accountEmail !== nextProfile.accountEmail
+          existing.accountEmail !== nextProfile.accountEmail ||
+          existing.accountName !== nextProfile.accountName
         ) {
           existing.profileName = nextProfile.name;
           existing.profileColor = nextProfile.color;
           existing.accountEmail = nextProfile.accountEmail;
+          existing.accountName = nextProfile.accountName;
           changed = true;
         }
 
@@ -525,8 +842,10 @@ class MailPulseStore {
           changed = true;
         }
 
-        if (flagsChanged || contentChanged || bodyExpanded || reopened) {
+        if (flagsChanged || contentChanged || bodyExpanded || addressingChanged || reopened || clearedStaleReplied) {
           Object.assign(existing, normalized, {
+            accountEmail: nextProfile.accountEmail,
+            accountName: nextProfile.accountName,
             receivedAt,
             hasExactTime,
             receivedDisplay,
@@ -535,11 +854,24 @@ class MailPulseStore {
             lastUpdatedAt: now,
           });
           const local = analyzeEmailLocal(existing, config);
-          const preserveLlm = existing.summarySource && existing.summarySource !== 'local' && !previewChanged && !bodyExpanded && !reopened;
+          const preserveLlm = existing.summarySource && existing.summarySource !== 'local' && !previewChanged && !bodyExpanded && !addressingChanged && !reopened && !clearedStaleReplied;
           existing.importanceScore = local.importanceScore;
           existing.priority = local.priority;
           existing.reasons = local.reasons;
+          existing.recipientRole = local.recipientRole;
+          existing.toPosition = Number.isInteger(local.toPosition) ? local.toPosition : -1;
+          existing.isPrimaryTo = Boolean(local.isPrimaryTo);
+          existing.userParticipatedInThread = Boolean(existing.userParticipatedInThread || local.userParticipatedInThread);
+          existing.involvement = local.involvement;
+          existing.isPassiveLoop = Boolean(local.isPassiveLoop);
+          existing.userMentioned = Boolean(local.userMentioned);
+          existing.addressedNames = Array.isArray(local.addressedNames) ? local.addressedNames : [];
           existing.triageVersion = local.triageVersion || TRIAGE_VERSION;
+          if (local.isPassiveLoop && !existing.flagged && !existing.boosted) {
+            existing.isNewArrival = false;
+            existing.newArrivalAcked = true;
+            existing.pendingLlmTriage = false;
+          }
           if (local.isNoise && !existing.boosted) {
             existing.isNoise = true;
             existing.noiseReason = local.noiseReason || '';
@@ -557,7 +889,7 @@ class MailPulseStore {
             existing.summarySource = 'local';
             existing.isNoise = Boolean(local.isNoise);
             existing.noiseReason = local.noiseReason || '';
-            if (!normalized.replied && !ignoreRead && !isTooOld && !local.isNoise) {
+            if (!normalized.replied && !ignoreRead && !isTooOld && !local.isNoise && !(local.isPassiveLoop && local.mentionStrength !== 'weak' && !existing.flagged && !existing.boosted)) {
               llmCandidates.push({ email: { ...existing }, localResult: local });
             }
           } else if (existing.replied) {
@@ -567,6 +899,10 @@ class MailPulseStore {
           } else if (ignoreRead) {
             existing.needsReply = false;
             existing.urgencyReason = buildUrgencyReason(existing.reasons, existing.actionTag, existing.priority, false, '');
+          } else if (local.isPassiveLoop && !existing.flagged && !existing.boosted) {
+            existing.needsReply = false;
+            existing.actionTag = local.actionTag;
+            existing.urgencyReason = local.urgencyReason;
           } else {
             existing.urgencyReason = buildUrgencyReason(existing.reasons, existing.actionTag, existing.priority, false, '');
           }
@@ -676,8 +1012,16 @@ class MailPulseStore {
       ? 'Already replied'
       : (llmResult.urgencyReason || buildUrgencyReason(email.reasons, email.actionTag, email.priority, email.isNoise, email.noiseReason));
     email.triageVersion = llmResult.triageVersion || TRIAGE_VERSION;
+    if (llmResult.recipientRole !== undefined) email.recipientRole = llmResult.recipientRole;
+    if (Number.isInteger(llmResult.toPosition)) email.toPosition = llmResult.toPosition;
+    if (llmResult.isPrimaryTo !== undefined) email.isPrimaryTo = Boolean(llmResult.isPrimaryTo);
+    if (llmResult.userParticipatedInThread !== undefined) email.userParticipatedInThread = Boolean(email.userParticipatedInThread || llmResult.userParticipatedInThread);
+    if (llmResult.involvement !== undefined) email.involvement = llmResult.involvement;
+    if (llmResult.isPassiveLoop !== undefined) email.isPassiveLoop = Boolean(llmResult.isPassiveLoop);
+    if (llmResult.userMentioned !== undefined) email.userMentioned = Boolean(llmResult.userMentioned);
+    if (Array.isArray(llmResult.addressedNames)) email.addressedNames = llmResult.addressedNames;
     email.pendingLlmTriage = false;
-    if (email.isNoise) {
+    if (email.isNoise || (email.isPassiveLoop && !email.flagged && !email.boosted)) {
       email.needsReply = false;
       email.isNewArrival = false;
       email.newArrivalAcked = true;
@@ -703,6 +1047,16 @@ class MailPulseStore {
     const maxEmailAgeHours = config?.maxEmailAgeHours ?? 24;
     let changed = false;
 
+    // Sanitize corrupted profile accountEmail values (e.g. ".comview")
+    for (const profile of Object.values(this.state.profiles)) {
+      if (!profile || !profile.accountEmail) continue;
+      const cleaned = sanitizeAccountEmail(profile.accountEmail);
+      if (cleaned !== profile.accountEmail) {
+        profile.accountEmail = cleaned;
+        changed = true;
+      }
+    }
+
     // Infer dateOrder per profile from stored active emails
     const activeByProfile = {};
     for (const email of Object.values(this.state.emails)) {
@@ -721,6 +1075,11 @@ class MailPulseStore {
     }
 
     for (const email of Object.values(this.state.emails)) {
+      if (isGhostRecord(email)) {
+        delete this.state.emails[email.id];
+        changed = true;
+        continue;
+      }
       if (email.status !== 'active') continue;
       const prevTriage = Number(email.triageVersion || 0);
       const dateOrder = dateOrderByProfile[email.profileId] || 'MDY';
@@ -756,16 +1115,42 @@ class MailPulseStore {
         continue;
       }
 
+      const prof = this.state.profiles[email.profileId];
+      if (prof && prof.accountEmail) {
+        const cleanProfEmail = sanitizeAccountEmail(prof.accountEmail);
+        if (cleanProfEmail && email.accountEmail !== cleanProfEmail) {
+          email.accountEmail = cleanProfEmail;
+        }
+        if (prof.accountName && email.accountName !== prof.accountName) {
+          email.accountName = prof.accountName;
+        }
+      } else {
+        if (prof && prof.accountName && email.accountName !== prof.accountName) {
+          email.accountName = prof.accountName;
+        }
+        if (email.accountEmail) {
+          email.accountEmail = sanitizeAccountEmail(email.accountEmail);
+        }
+      }
+
       const tooOld = !email.boosted && isEmailTooOld(email, maxEmailAgeHours, now);
       const readIgnored = ignoreReadEmails && !email.unread && !email.boosted;
       const local = analyzeEmailLocal(email, config);
-      const keepLlmSummary = email.summarySource && email.summarySource !== 'local' && !forceLlmRetriage && prevTriage >= 2;
+      const keepLlmSummary = email.summarySource && email.summarySource !== 'local' && !forceLlmRetriage && prevTriage >= TRIAGE_VERSION;
 
       email.importanceScore = local.importanceScore;
       email.priority = local.priority;
+      email.recipientRole = local.recipientRole;
+      email.toPosition = Number.isInteger(local.toPosition) ? local.toPosition : -1;
+      email.isPrimaryTo = Boolean(local.isPrimaryTo);
+      email.userParticipatedInThread = Boolean(email.userParticipatedInThread || local.userParticipatedInThread);
+      email.involvement = local.involvement;
+      email.isPassiveLoop = Boolean(local.isPassiveLoop);
+      email.userMentioned = Boolean(local.userMentioned);
+      email.addressedNames = Array.isArray(local.addressedNames) ? local.addressedNames : [];
       email.triageVersion = local.triageVersion || TRIAGE_VERSION;
 
-      if (tooOld || readIgnored) {
+      if (tooOld || readIgnored || (local.isPassiveLoop && !email.flagged && !email.boosted)) {
         email.isNewArrival = false;
         email.newArrivalAcked = true;
         email.pendingLlmTriage = false;
@@ -790,7 +1175,7 @@ class MailPulseStore {
         email.reasons = local.reasons;
         email.urgencyReason = local.urgencyReason;
         email.summarySource = 'local';
-        if (onNeedsLlm && !email.isNoise && !tooOld && !readIgnored && (prevTriage < TRIAGE_VERSION || forceLlmRetriage)) {
+        if (onNeedsLlm && !email.isNoise && !tooOld && !readIgnored && !(local.isPassiveLoop && local.mentionStrength !== 'weak' && !email.flagged && !email.boosted) && (prevTriage < TRIAGE_VERSION || forceLlmRetriage)) {
           onNeedsLlm({ ...email }, local);
         }
       } else {
@@ -866,6 +1251,9 @@ class MailPulseStore {
         break;
       case 'unboost':
         email.boosted = false;
+        if (email.isPassiveLoop && !email.flagged) {
+          email.needsReply = false;
+        }
         break;
       case 'mute_sender':
         email.isNoise = true;
@@ -886,6 +1274,28 @@ class MailPulseStore {
     email.lastUpdatedAt = now;
     this._bumpVersion();
     return { ok: true, email: { ...email }, version: this.state.version };
+  }
+
+  dismissAllFiltered(config = {}, now = Date.now()) {
+    const maxEmailAgeHours = config?.maxEmailAgeHours ?? 24;
+    let dismissedCount = 0;
+    for (const email of Object.values(this.state.emails)) {
+      if (!email || email.status !== 'active') continue;
+      if (email.snoozedUntil && email.snoozedUntil > now) continue;
+      if (email.boosted || !email.isNoise) continue;
+      if (isEmailTooOld(email, maxEmailAgeHours, now)) continue;
+      email.status = 'dismissed';
+      email.snoozedUntil = null;
+      email.isNewArrival = false;
+      email.newArrivalAcked = true;
+      email.pendingLlmTriage = false;
+      email.lastUpdatedAt = now;
+      dismissedCount += 1;
+    }
+    if (dismissedCount > 0) {
+      this._bumpVersion();
+    }
+    return { ok: true, dismissedCount, version: this.state.version };
   }
 
   markReminded(emailIds, now = Date.now()) {
@@ -1159,12 +1569,12 @@ class MailPulseStore {
       version: this.state.version,
       generatedAt: now,
       profiles: this.getProfilesWithHealth(now),
-      emails: evaluated.needsReplyList,
-      allUnread,
-      snoozed: evaluated.snoozedList,
-      filtered: evaluated.filteredList,
-      newArrivals,
-      dueReminders: mergedDueReminders,
+      emails: evaluated.needsReplyList.map(projectEmailForSnapshot),
+      allUnread: allUnread.map(projectEmailForSnapshot),
+      snoozed: evaluated.snoozedList.map(projectEmailForSnapshot),
+      filtered: evaluated.filteredList.slice(0, MAX_FILTERED_SNAPSHOT).map(projectEmailForSnapshot),
+      newArrivals: newArrivals.map(projectEmailForSnapshot),
+      dueReminders: mergedDueReminders.map(projectEmailForSnapshot),
       goals: todayGoals,
       goalScorecard: scorecard,
       dueGoalReminder,

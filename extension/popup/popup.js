@@ -103,6 +103,7 @@
 
     const cfg = res.localConfig;
     $('profileName').value = cfg.profileName || '';
+    $('accountEmailOverride').value = cfg.accountEmailOverride || '';
     selectedColor = cfg.profileColor || C.PROFILE_COLORS[0].hex;
     $('bridgeUrl').value = cfg.bridgeUrl || C.DEFAULT_BRIDGE_URL;
     $('bridgeToken').value = cfg.bridgeToken || '';
@@ -144,6 +145,9 @@
     $('llmApiKey').value = '';
 
     $('userRoleContext').value = s.userRoleContext || '';
+    $('userAliases').value = (s.userAliases || []).join(', ');
+    $('userEmails').value = (s.userEmails || []).join(', ');
+    $('treatCcAsFyi').checked = s.treatCcAsFyi !== false;
     $('filterNoise').checked = s.filterNoise !== false;
     $('ignoreReadEmails').checked = s.ignoreReadEmails !== false;
     $('maxEmailAgeHours').value = String(s.maxEmailAgeHours ?? 24);
@@ -174,6 +178,9 @@
   function buildAiPayload() {
     return {
       userRoleContext: $('userRoleContext').value.trim(),
+      userAliases: $('userAliases').value,
+      userEmails: $('userEmails').value,
+      treatCcAsFyi: $('treatCcAsFyi').checked,
       filterNoise: $('filterNoise').checked,
       ignoreReadEmails: $('ignoreReadEmails').checked,
       maxEmailAgeHours: Number($('maxEmailAgeHours').value) || 24,
@@ -265,6 +272,7 @@
         type: C.MSG.SAVE_LOCAL_CONFIG,
         config: {
           profileName: $('profileName').value.trim(),
+          accountEmailOverride: $('accountEmailOverride').value.trim(),
           profileColor: selectedColor,
           bridgeUrl: $('bridgeUrl').value.trim(),
           bridgeToken: $('bridgeToken').value.trim(),

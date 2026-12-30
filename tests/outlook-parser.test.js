@@ -358,3 +358,221 @@ test('extracts timeTitle, enforces explicit read over bold fallback, detects rep
   assert.ok(pane);
   assert.equal(pane.userReplied, true);
 });
+
+test('detectAccountInfo separates adjacent DOM text nodes and fixes glued email suffixes', () => {
+  const doc = makeDoc('Mail - Inbox - Outlook', [
+    el('button', { 'data-testid': 'mectrl_headerPicture', 'aria-label': 'Account manager for Ramachandra Joshi' }, [
+      el('span', {}, ['ramachandra.joshi@company.com']),
+      el('span', {}, ['View account']),
+    ]),
+  ]);
+
+  const info = detectAccountInfo(doc);
+  assert.equal(info.accountEmail, 'ramachandra.joshi@company.com');
+  assert.equal(info.accountName, 'Ramachandra Joshi');
+});
+
+test('extractReadingPane picks latest message in thread, strips quoted subtrees, and extracts To/Cc headers', () => {
+  const doc = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { id: 'O365_MainLink_Me', 'aria-label': 'Account manager for Ramachandra Joshi (ram@company.com)' }),
+    el('div', { role: 'listbox' }, [
+      el('div', { role: 'option', 'aria-selected': 'true', 'data-convid': 'conv-multi' }, [
+        el('span', {}, ['Rajesh Kumar']),
+        el('span', {}, ['RE: Cluster quote']),
+        el('span', {}, ['3:10 PM']),
+        el('span', {}, ['Dear Ivana, please send updated quote for 64GB RAM nodes.']),
+      ]),
+    ]),
+    el('div', { 'aria-label': 'Reading Pane' }, [
+      el('div', { role: 'heading', 'aria-level': '2' }, ['RE: Cluster quote']),
+      // Message 1 (older)
+      el('div', { class: 'msg-card' }, [
+        el('div', { 'aria-label': 'To: Ramachandra Joshi <ram@company.com>' }),
+        el('div', { 'aria-label': 'Message body', role: 'document' }, [
+          'Hi Ram, can you review the initial sizing?',
+        ]),
+      ]),
+      // Message 2 (latest, matching preview, with user in CC and quoted history)
+      el('div', { class: 'msg-card' }, [
+        el('div', { 'aria-label': 'To: Ivana Smith <ivana@vendor.com>' }),
+        el('div', { 'aria-label': 'Cc: You, Suresh MJ <suresh@company.com>' }),
+        el('div', { 'aria-label': 'Message body', role: 'document' }, [
+          el('div', {}, ['Dear Ivana, please send updated quote for 64GB RAM nodes.']),
+          el('div', { id: 'divRplyFwdMsg' }, ['From: Old sender Sent: Yesterday @Ram please approve ASAP!']),
+          el('blockquote', {}, ['Earlier quoted text asking Ram?']),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const pane = extractReadingPane(doc);
+  assert.ok(pane);
+  assert.equal(pane.convId, 'conv-multi');
+  assert.equal(pane.recipientRole, 'cc');
+  assert.ok(pane.toRecipients.some((r) => r.includes('Ivana Smith')));
+  assert.ok(pane.ccRecipients.some((r) => r === 'You'));
+  assert.ok(pane.latestBodyExcerpt.includes('Dear Ivana'));
+  assert.ok(!pane.latestBodyExcerpt.includes('@Ram please approve ASAP'), 'must exclude #divRplyFwdMsg');
+  assert.ok(!pane.latestBodyExcerpt.includes('Earlier quoted text'), 'must exclude blockquote');
+  assert.ok(pane.bodyExcerpt.includes('Dear Ivana'));
+});
+
+test('parseRow detects explicit CC badge without false-positive on 2-letter CC initials circle', () => {
+  const doc = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { role: 'listbox' }, [
+      el('div', { role: 'option', 'aria-label': 'Unread Chris Carter Budget approval 10:00 AM Please review' }, [
+        el('div', { 'data-convid': 'conv-initials' }, [
+          el('div', { 'aria-hidden': 'true' }, ['CC']),
+          el('span', {}, ['Chris Carter']),
+          el('span', {}, ['Budget approval']),
+          el('span', {}, ['10:00 AM']),
+          el('span', {}, ['Please review']),
+        ]),
+      ]),
+      el('div', { role: 'option', 'aria-label': 'Unread In Cc Boss Update 10:05 AM FYI only' }, [
+        el('div', { 'data-convid': 'conv-cc-row' }, [
+          el('span', { 'aria-label': 'Cc' }, ['CC']),
+          el('span', {}, ['Boss']),
+          el('span', {}, ['Update']),
+          el('span', {}, ['10:05 AM']),
+          el('span', {}, ['FYI only']),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const msgs = extractMessagesFromDocument(doc);
+  const byId = Object.fromEntries(msgs.map((m) => [m.convId, m]));
+  assert.equal(byId['conv-initials'].recipientRole, 'unknown');
+  assert.equal(byId['conv-cc-row'].recipientRole, 'cc');
+});
+
+test('detectAccountInfo falls back to document.title display name when header has only initials', () => {
+  const doc = makeDoc('Mail - Ramachandra Joshi - Outlook', [
+    el('button', { id: 'O365_MainLink_Me' }, ['RJ']),
+  ]);
+  const info = detectAccountInfo(doc);
+  assert.equal(info.accountName, 'Ramachandra Joshi');
+  assert.equal(info.accountEmail, '');
+
+  const folderDoc = makeDoc('Mail - Inbox - Outlook', []);
+  assert.equal(detectAccountInfo(folderDoc).accountName, '');
+});
+
+test('strips PUA glyphs from folder labels so Sent Items and Drafts are non-inbox', () => {
+  const sentDoc = makeDoc('Mail - Outlook', [
+    el('div', { role: 'treeitem', 'aria-selected': 'true', 'aria-label': '\ueff6\ueff7Sent Itemsselected' }),
+  ]);
+  const sentFolder = detectActiveFolder(sentDoc);
+  assert.equal(sentFolder.isInboxLike, false);
+  assert.equal(sentFolder.folderName, 'Sent Items');
+
+  const draftDoc = makeDoc('Mail - Outlook', [
+    el('div', { role: 'treeitem', 'aria-selected': 'true', 'aria-label': '\ue7dc\ue7ddDraftsselected[1]item' }),
+  ]);
+  const draftFolder = detectActiveFolder(draftDoc);
+  assert.equal(draftFolder.isInboxLike, false);
+  assert.equal(draftFolder.folderName, 'Drafts');
+});
+
+test('extractReadingPane climbs deep Fluent UI tree, reads button persona pills, scopes userReplied, and builds threadContext', () => {
+  function wrapDeep(child, depth) {
+    let cur = child;
+    for (let i = 0; i < depth; i++) {
+      cur = el('div', { class: `fluent-${i}` }, [cur]);
+    }
+    return cur;
+  }
+
+  const msg1 = el('div', { class: 'turn-1' }, [
+    el('div', { 'aria-label': 'You replied on 12/30/2026 7:00 PM' }),
+    wrapDeep(el('div', { 'aria-label': 'Message body', role: 'document' }, [
+      'Can we enable RDP and VPN access before migration cutover?',
+    ]), 9),
+  ]);
+
+  const msg2 = el('div', { class: 'turn-2' }, [
+    el('div', {}, [
+      el('span', {}, ['To:']),
+      el('div', {}, [
+        el('button', { title: 'ramachandra.joshi@company.example.com' }, ['\uf61f Ramachandra Joshi']),
+        el('button', { title: 'rajesh@company.example.com' }, ['\uf61f Rajesh Kumar']),
+        el('button', {}, ['Reply all']),
+        el('button', {}, ['Show details']),
+      ]),
+    ]),
+    wrapDeep(el('div', { 'aria-label': 'Message body', role: 'document' }, [
+      'I disabled RDP and restricted VPN access to the deployment server.',
+    ]), 10),
+  ]);
+
+  const doc = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { id: 'O365_MainLink_Me', 'aria-label': 'Account manager for Ramachandra Joshi (joshiramachandra.joshi@company.example.com)' }),
+    el('div', { role: 'listbox', 'aria-label': 'Message list' }, [
+      el('div', { role: 'option', 'aria-selected': 'true', 'data-convid': 'conv-deep' }, [
+        el('span', {}, ['Alex Meyer']),
+        el('span', {}, ['ClientA - Start - Migration']),
+        el('span', {}, ['8:10 PM']),
+        el('span', {}, ['I disabled RDP and restricted VPN access to the deployment server.']),
+      ]),
+    ]),
+    el('div', { 'aria-label': 'Reading Pane' }, [
+      el('div', { role: 'heading', 'aria-level': '2' }, ['ClientA - Start - Migration']),
+      msg1,
+      msg2,
+    ]),
+  ]);
+
+  const account = detectAccountInfo(doc);
+  assert.equal(account.accountEmail, 'ramachandra.joshi@company.example.com');
+
+  const pane = extractReadingPane(doc);
+  assert.ok(pane);
+  assert.equal(pane.convId, 'conv-deep');
+  assert.equal(pane.userReplied, false, 'userReplied must be scoped strictly to latest message');
+  assert.equal(pane.threadHasUserReply, true, 'earlier reply marker must set threadHasUserReply');
+  assert.equal(pane.recipientRole, 'to');
+  assert.equal(pane.toRecipients.length, 2);
+  assert.ok(pane.toRecipients[0].includes('Ramachandra Joshi') && !pane.toRecipients[0].includes('\uf61f'));
+  assert.ok(pane.toRecipients[1].includes('Rajesh Kumar') && !pane.toRecipients[1].includes('\uf61f'));
+  assert.ok(!pane.toRecipients.some((r) => /reply all|show details/i.test(r)));
+  assert.ok(pane.threadContext.includes('RDP and VPN access before migration cutover'));
+});
+
+test('extractMessagesFromDocument ignores Reading Pane and compose picker ghost options', () => {
+  const doc = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { role: 'listbox', 'aria-label': 'Message list' }, [
+      el('div', { role: 'option', 'data-convid': 'real-1' }, [
+        el('span', {}, ['Alex Meyer']),
+        el('span', {}, ['ClientA - Start - Migration']),
+        el('span', {}, ['8:10 PM']),
+        el('span', {}, ['Please review server access.']),
+      ]),
+    ]),
+    el('div', { 'aria-label': 'Reading Pane' }, [
+      el('div', { role: 'listbox' }, [
+        el('div', { role: 'option' }, ['Alex Meyer - Alex.Meyer@vendor.example.com']),
+      ]),
+    ]),
+    el('div', { role: 'listbox', 'aria-label': 'To recipients' }, [
+      el('div', { role: 'option' }, ['Someone Else']),
+    ]),
+  ]);
+
+  const msgs = extractMessagesFromDocument(doc);
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].convId, 'real-1');
+});
+
+test('detectAccountInfo reads img[alt*="@"] and URL login_hint fallback', () => {
+  const doc = makeDoc('Mail - Inbox - Outlook', [
+    el('img', { alt: 'ramachandra.joshi@client.example.com' }),
+  ]);
+  assert.equal(detectAccountInfo(doc).accountEmail, 'ramachandra.joshi@client.example.com');
+
+  const urlDoc = {
+    ...makeDoc('Mail - Inbox - Outlook', []),
+    location: { href: 'https://outlook.cloud.microsoft/mail/?login_hint=ram%40client.example.com' },
+  };
+  assert.equal(detectAccountInfo(urlDoc).accountEmail, 'ram@client.example.com');
+});

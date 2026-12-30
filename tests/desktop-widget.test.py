@@ -188,6 +188,12 @@ class BridgeClientTest(unittest.TestCase):
         self.assertEqual(self.received[2]["path"], "/api/reminders/ack")
         self.assertEqual(self.received[2]["body"], {"emailIds": ["p1::c1"]})
 
+    def test_dismiss_filtered(self) -> None:
+        client = widget.BridgeClient(self.cfg_path)
+        self.assertTrue(client.dismiss_filtered()["ok"])
+        self.assertEqual(self.received[0]["path"], "/api/emails/dismiss-filtered")
+        self.assertEqual(self.received[0]["body"], {})
+
     def test_goal_methods(self) -> None:
         client = widget.BridgeClient(self.cfg_path)
         self.assertTrue(client.add_goal("Finish architecture deck", linked_email_id="p1::c1")["ok"])
@@ -435,6 +441,167 @@ class WidgetStabilityAndMonitorTest(unittest.TestCase):
                 self.assertGreaterEqual(app._last_geom[2], 1920)
             finally:
                 app.quit_app()
+
+    def test_incremental_card_reconciliation_optimistic_and_pagination(self) -> None:
+        import time
+
+        def make_filtered_state(version: int, count: int) -> dict:
+            items = [
+                {
+                    "id": f"p1::f{i}",
+                    "profileId": "p1",
+                    "profileName": "NSP Email",
+                    "profileColor": "#8b5cf6",
+                    "sender": f"Sender {i}",
+                    "subject": f"Filtered subject {i}",
+                    "summary": "Promotional email summary for testing incremental reconciliation.",
+                    "noiseReason": "Promotion / newsletter / no-reply",
+                    "actionTag": "Filtered",
+                    "priority": "low",
+                    "waitingMinutes": i * 5,
+                    "receivedDisplay": "Today, 2:00 PM",
+                    "summarySource": "local",
+                }
+                for i in range(count)
+            ]
+            return {
+                "ok": True,
+                "unchanged": False,
+                "version": version,
+                "profiles": [
+                    {"profileId": "p1", "name": "NSP Email", "color": "#8b5cf6", "status": "online", "watchingInbox": True},
+                ],
+                "emails": [],
+                "allUnread": [],
+                "snoozed": [],
+                "filtered": items,
+                "dueReminders": [],
+                "goals": [],
+                "goalScorecard": {"goalsDone": 0, "goalsTotal": 0, "goalsPending": 0, "repliedToday": 0, "pendingReplies": 0, "yesterdayPendingCount": 0},
+                "counts": {"needsReply": 0, "critical": 0, "high": 0, "snoozed": 0, "unread": 0, "filtered": count, "goalsDone": 0, "goalsTotal": 0, "goalsPending": 0},
+            }
+
+        root, app = self._make_app()
+        try:
+            app.active_tab = "filtered"
+            st40 = make_filtered_state(version=1, count=40)
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st40})
+            app._toggle_expand(True)
+            root.update()
+
+            # Pagination caps initial cards to PAGE_SIZE (15)
+            self.assertEqual(len(app._email_card_refs), widget.PAGE_SIZE)
+            self.assertIsNotNone(app._show_more_btn)
+            self.assertIn("25 remaining", app._show_more_btn.cget("text"))
+
+            surviving_ids_before = {eid: str(ref["outer"]) for eid, ref in app._email_card_refs.items()}
+
+            # Optimistic dismiss removes card 0 immediately (< 150 ms) without rebuilding surviving cards
+            with mock.patch.object(app, "_run_async"):
+                t0 = time.perf_counter()
+                app._perform_action("p1::f0", "dismiss")
+                root.update()
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+            self.assertLess(elapsed_ms, 150.0, f"Optimistic dismiss took too long: {elapsed_ms:.1f} ms")
+            self.assertNotIn("p1::f0", app._email_card_refs)
+            self.assertEqual(len(app._email_card_refs), widget.PAGE_SIZE)
+            self.assertEqual(app.state["counts"]["filtered"], 39)
+
+            # All 14 surviving cards kept the exact same tkinter widget instances (zero rebuilds)
+            for i in range(1, widget.PAGE_SIZE):
+                eid = f"p1::f{i}"
+                self.assertEqual(str(app._email_card_refs[eid]["outer"]), surviving_ids_before[eid])
+
+            # Stale poll from before the action must NOT resurrect dismissed card
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st40}, seq=0)
+            self.assertNotIn("p1::f0", app._email_card_refs)
+
+            # Show more appends next page without rebuilding the first 15 cards
+            before_more = {eid: str(ref["outer"]) for eid, ref in app._email_card_refs.items()}
+            app._visible_limit += widget.PAGE_SIZE
+            app._render_main()
+            self.assertEqual(len(app._email_card_refs), 30)
+            for eid, widget_id in before_more.items():
+                self.assertEqual(str(app._email_card_refs[eid]["outer"]), widget_id)
+        finally:
+            app.quit_app()
+
+    def test_toast_header_and_passive_loop_badges(self) -> None:
+        self.assertEqual(
+            widget.get_toast_header_meta({"priority": "high", "needsReply": False}),
+            (widget.COLOR_HIGH, "IMPORTANT FYI"),
+        )
+        self.assertEqual(
+            widget.get_toast_header_meta({"priority": "high", "needsReply": True}),
+            (widget.COLOR_HIGH, "NEEDS REPLY"),
+        )
+        self.assertEqual(
+            widget.get_toast_header_meta({"priority": "critical", "needsReply": False}),
+            (widget.COLOR_CRITICAL, "URGENT · FYI"),
+        )
+        self.assertEqual(
+            widget.get_toast_header_meta({"priority": "critical", "flagged": True, "needsReply": False}),
+            (widget.COLOR_CRITICAL, "URGENT"),
+        )
+
+        self.assertEqual(
+            widget.get_loop_badge_text({"isPassiveLoop": True, "recipientRole": "cc", "involvement": "cc_fyi"}),
+            "CC",
+        )
+        self.assertEqual(
+            widget.get_loop_badge_text({"isPassiveLoop": True, "involvement": "other_addressed"}),
+            "IN LOOP",
+        )
+        self.assertEqual(
+            widget.get_loop_badge_text({"isPassiveLoop": True, "involvement": "self_sent"}),
+            "SENT",
+        )
+        self.assertEqual(
+            widget.get_loop_badge_text({"isPassiveLoop": True, "recipientRole": "cc", "boosted": True}),
+            "",
+        )
+
+        root, app = self._make_app()
+        try:
+            app.active_tab = "allUnread"
+            st = _sample_state(version=1, needs_reply=0)
+            st["allUnread"] = [
+                {
+                    "id": "p1::cc1",
+                    "profileId": "p1",
+                    "profileName": "Client A",
+                    "profileColor": "#6366f1",
+                    "sender": "VP",
+                    "subject": "Quote thread",
+                    "summary": "Dear Rajesh, please send quote.",
+                    "actionTag": "CC · FYI",
+                    "priority": "normal",
+                    "needsReply": False,
+                    "recipientRole": "cc",
+                    "involvement": "cc_fyi",
+                    "isPassiveLoop": True,
+                    "waitingMinutes": 5,
+                    "summarySource": "local",
+                }
+            ]
+            st["counts"]["unread"] = 1
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st})
+            app._toggle_expand(True)
+            root.update()
+            ref_before = app._email_card_refs["p1::cc1"]
+            sk_before = ref_before["struct_key"]
+            self.assertIn("cc", sk_before)
+            self.assertIn(True, sk_before)
+
+            # Updating recipientRole/isPassiveLoop changes struct_key and rebuilds card cleanly
+            st2 = _sample_state(version=2, needs_reply=0)
+            st2["allUnread"] = [dict(st["allUnread"][0], recipientRole="to", isPassiveLoop=False, needsReply=True)]
+            st2["counts"]["unread"] = 1
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st2})
+            self.assertNotEqual(app._email_card_refs["p1::cc1"]["struct_key"], sk_before)
+        finally:
+            app.quit_app()
 
 
 if __name__ == "__main__":

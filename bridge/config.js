@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { sanitizeAccountEmail } = require('./addressing');
 
 const DEFAULT_DATA_DIR = path.join(__dirname, 'data');
 
@@ -43,6 +44,9 @@ function createDefaultConfig() {
     vipSenders: [],
     ignoredSenders: [],
     urgentKeywords: [],
+    userAliases: [],
+    userEmails: [],
+    treatCcAsFyi: true,
     filterNoise: true,
     ignoreReadEmails: true,
     maxEmailAgeHours: 24,
@@ -75,11 +79,30 @@ function normalizeStringList(input) {
   return out;
 }
 
-function atomicWriteJson(filePath, data) {
+function normalizeEmailList(input) {
+  const arr = Array.isArray(input)
+    ? input
+    : typeof input === 'string'
+      ? input.split(/[,\n;]+/)
+      : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of arr) {
+    const cleaned = sanitizeAccountEmail(String(item || ''));
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function atomicWriteJson(filePath, data, { compact = false } = {}) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  const payload = compact ? JSON.stringify(data) : JSON.stringify(data, null, 2);
+  fs.writeFileSync(tmpPath, payload, 'utf8');
   fs.renameSync(tmpPath, filePath);
 }
 
@@ -117,6 +140,9 @@ function normalizeConfig(raw, fallback = createDefaultConfig()) {
     vipSenders: normalizeStringList(src.vipSenders !== undefined ? src.vipSenders : fallback.vipSenders),
     ignoredSenders: normalizeStringList(src.ignoredSenders !== undefined ? src.ignoredSenders : fallback.ignoredSenders),
     urgentKeywords: normalizeStringList(src.urgentKeywords !== undefined ? src.urgentKeywords : fallback.urgentKeywords),
+    userAliases: normalizeStringList(src.userAliases !== undefined ? src.userAliases : fallback.userAliases),
+    userEmails: normalizeEmailList(src.userEmails !== undefined ? src.userEmails : fallback.userEmails),
+    treatCcAsFyi: typeof src.treatCcAsFyi === 'boolean' ? src.treatCcAsFyi : (typeof fallback.treatCcAsFyi === 'boolean' ? fallback.treatCcAsFyi : true),
     filterNoise: typeof src.filterNoise === 'boolean' ? src.filterNoise : fallback.filterNoise,
     ignoreReadEmails: typeof src.ignoreReadEmails === 'boolean' ? src.ignoreReadEmails : fallback.ignoreReadEmails,
     maxEmailAgeHours: clampInt(src.maxEmailAgeHours, 1, 720, fallback.maxEmailAgeHours),
@@ -210,6 +236,9 @@ function getPublicSettings(config) {
     vipSenders: [...(config.vipSenders || [])],
     ignoredSenders: [...(config.ignoredSenders || [])],
     urgentKeywords: [...(config.urgentKeywords || [])],
+    userAliases: [...(config.userAliases || [])],
+    userEmails: [...(config.userEmails || [])],
+    treatCcAsFyi: config.treatCcAsFyi !== false,
     filterNoise: config.filterNoise !== false,
     ignoreReadEmails: config.ignoreReadEmails !== false,
     maxEmailAgeHours: config.maxEmailAgeHours ?? 24,
@@ -286,6 +315,9 @@ function updateSettings(current, patch) {
     vipSenders: p.vipSenders !== undefined ? p.vipSenders : current.vipSenders,
     ignoredSenders: p.ignoredSenders !== undefined ? p.ignoredSenders : current.ignoredSenders,
     urgentKeywords: p.urgentKeywords !== undefined ? p.urgentKeywords : current.urgentKeywords,
+    userAliases: p.userAliases !== undefined ? p.userAliases : current.userAliases,
+    userEmails: p.userEmails !== undefined ? p.userEmails : current.userEmails,
+    treatCcAsFyi: typeof p.treatCcAsFyi === 'boolean' ? p.treatCcAsFyi : (current.treatCcAsFyi !== false),
     filterNoise: typeof p.filterNoise === 'boolean' ? p.filterNoise : current.filterNoise,
     ignoreReadEmails: typeof p.ignoreReadEmails === 'boolean' ? p.ignoreReadEmails : current.ignoreReadEmails,
     maxEmailAgeHours: p.maxEmailAgeHours !== undefined ? p.maxEmailAgeHours : current.maxEmailAgeHours,

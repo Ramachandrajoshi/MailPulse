@@ -356,13 +356,11 @@ test('reading an FYI email clears it automatically, while unread needsReply stay
       { now: t0 }
     );
 
-    // Override fyi-1 to simulate LLM classifying it as high-score work_fyi (needsReply: false)
-    store.state.emails['p1::fyi-1'].needsReply = false;
-    store.state.emails['p1::fyi-1'].priority = 'high';
-
+    // Explicit FYI: email stays in Work (allUnread) while unread and is excluded from Reply tab (emails)
     const snapUnread = store.getSnapshot(config, t0 + 1000);
     assert.equal(snapUnread.counts.unread, 2);
-    assert.ok(snapUnread.emails.some((e) => e.id === 'p1::fyi-1'), 'unread high-priority FYI shows while unread');
+    assert.ok(!snapUnread.emails.some((e) => e.id === 'p1::fyi-1'), 'explicit FYI email must stay out of Reply tab');
+    assert.ok(snapUnread.allUnread.some((e) => e.id === 'p1::fyi-1'), 'explicit FYI email remains visible in Work tab while unread');
     assert.ok(snapUnread.emails.some((e) => e.id === 'p1::ask-1'), 'unread needsReply email shows');
 
     // User reads BOTH emails in Edge (ignoreReadEmails=true by default) -> both clear!
@@ -559,6 +557,360 @@ test('ignores old scrolled emails, new-folder baseline, already-replied on first
     const legacy = store.state.emails['p1::legacy-old'];
     assert.ok(Number.isFinite(legacy.receivedAt));
     assert.ok(!store.getSnapshot(config, now).emails.some((e) => e.id === 'p1::legacy-old'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('excludes ancient noise from filteredList, strips bodyExcerpt/preview from snapshot, and dismissAllFiltered clears active noise', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
+    const config = createDefaultConfig();
+    const now = new Date(2026, 11, 30, 19, 0, 0, 0).getTime();
+
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'NSP', color: '#6366f1' },
+      [
+        {
+          convId: 'noise-fresh',
+          sender: 'Promo',
+          senderEmail: 'no-reply@promo.example.com',
+          subject: 'Big sale today',
+          preview: 'Unsubscribe anytime',
+          bodyExcerpt: 'Long body text that should not bloat /api/state snapshots.',
+          timeText: '5:00 PM',
+          unread: true,
+        },
+        {
+          convId: 'noise-ancient',
+          sender: 'Old Promo',
+          senderEmail: 'no-reply@oldpromo.example.com',
+          subject: 'October conference highlights',
+          preview: 'Unsubscribe anytime',
+          timeText: '10/7/2026',
+          unread: true,
+        },
+      ],
+      config,
+      { now, folder: 'Inbox' }
+    );
+
+    const snap = store.getSnapshot(config, now);
+    assert.equal(snap.counts.filtered, 1, 'ancient noise older than maxEmailAgeHours must not appear in Flt');
+    assert.equal(snap.filtered[0].id, 'p1::noise-fresh');
+    assert.equal(snap.filtered[0].bodyExcerpt, undefined);
+    assert.equal(snap.filtered[0].preview, undefined);
+
+    const bulk = store.dismissAllFiltered(config, now);
+    assert.equal(bulk.ok, true);
+    assert.equal(bulk.dismissedCount, 1);
+
+    const snapAfter = store.getSnapshot(config, now);
+    assert.equal(snapAfter.counts.filtered, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('reading pane Cc discovery downgrades active email, new @mention escalates, and reminders exclude passive loop', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
+    const config = { ...createDefaultConfig(), userAliases: ['Ram'] };
+    const now = new Date(2026, 11, 30, 14, 0, 0, 0).getTime();
+
+    // Baseline with malformed accountEmail -> sanitized on sync!
+    store.upsertProfileBatch(
+      {
+        profileId: 'p1',
+        name: 'Work',
+        color: '#6366f1',
+        accountEmail: 'ramachandra.joshi@company.comview',
+        accountName: 'Ramachandra Joshi',
+      },
+      [{
+        convId: 'init-1',
+        sender: 'Colleague',
+        subject: 'Welcome',
+        preview: 'Hello',
+        timeText: '1:00 PM',
+        unread: true,
+      }],
+      config,
+      { now, folder: 'Inbox' }
+    );
+    assert.equal(store.state.profiles.p1.accountEmail, 'ramachandra.joshi@company.com');
+    assert.equal(store.state.profiles.p1.accountName, 'Ramachandra Joshi');
+
+    // New urgent-looking email arrives (unknown role initially -> actionable)
+    const r1 = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1', accountEmail: 'ramachandra.joshi@company.com', accountName: 'Ramachandra Joshi' },
+      [{
+        convId: 'thread-1',
+        sender: 'Client VP',
+        senderEmail: 'vp@client.com',
+        subject: 'URGENT: Rollout approval needed?',
+        preview: 'Please approve the rollout ASAP.',
+        timeText: '1:58 PM',
+        unread: true,
+      }],
+      config,
+      { now: now + 1000, folder: 'Inbox' }
+    );
+    assert.equal(r1.newArrivalCount, 1);
+    let snap = store.getSnapshot(config, now + 1000);
+    assert.ok(snap.emails.some((e) => e.id === 'p1::thread-1'));
+
+    // User opens Reading Pane revealing Cc: You and greeting to Rajesh (not in batch list!) -> immediate downgrade!
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1', accountEmail: 'ramachandra.joshi@company.com', accountName: 'Ramachandra Joshi' },
+      [],
+      config,
+      {
+        now: now + 2000,
+        folder: 'Inbox',
+        readingPane: {
+          convId: 'thread-1',
+          subject: 'URGENT: Rollout approval needed?',
+          bodyExcerpt: 'Dear Rajesh, please approve ASAP.',
+          latestBodyExcerpt: 'Dear Rajesh, please approve ASAP.',
+          toRecipients: ['Rajesh Kumar'],
+          ccRecipients: ['You'],
+          recipientRole: 'cc',
+          userReplied: false,
+        },
+      }
+    );
+
+    snap = store.getSnapshot(config, now + 2000);
+    assert.ok(!snap.emails.some((e) => e.id === 'p1::thread-1'), 'CC passive loop must be excluded from Reply tab');
+    assert.ok(!snap.dueReminders.some((e) => e.id === 'p1::thread-1'), 'CC passive loop must be excluded from dueReminders');
+    assert.ok(!snap.newArrivals.some((e) => e.id === 'p1::thread-1'), 'CC passive loop must clear isNewArrival');
+    const workCard = snap.allUnread.find((e) => e.id === 'p1::thread-1');
+    assert.ok(workCard, 'CC email stays visible in Work (allUnread) tab');
+    assert.equal(workCard.recipientRole, 'cc');
+    assert.equal(workCard.isPassiveLoop, true);
+    assert.equal(workCard.involvement, 'cc_fyi');
+    assert.equal(workCard.toRecipients, undefined, 'snapshot must omit toRecipients');
+    assert.equal(workCard.ccRecipients, undefined, 'snapshot must omit ccRecipients');
+    assert.equal(workCard.latestBodyExcerpt, undefined, 'snapshot must omit latestBodyExcerpt');
+
+    // New reply arrives WITHOUT mention -> stays passive, no arrival alert
+    const rNoMention = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1', accountEmail: 'ramachandra.joshi@company.com', accountName: 'Ramachandra Joshi' },
+      [{
+        convId: 'thread-1',
+        sender: 'Rajesh Kumar',
+        senderEmail: 'rajesh@company.com',
+        subject: 'URGENT: Rollout approval needed?',
+        preview: 'Thanks, I will review this shortly.',
+        timeText: '1:59 PM',
+        unread: true,
+      }],
+      config,
+      { now: now + 3000, folder: 'Inbox' }
+    );
+    assert.equal(rNoMention.newArrivalCount, 0);
+
+    // New reply arrives WITH @Ram mention -> escalates back to actionable Reply tab & alerts!
+    const rEscalated = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1', accountEmail: 'ramachandra.joshi@company.com', accountName: 'Ramachandra Joshi' },
+      [{
+        convId: 'thread-1',
+        sender: 'Rajesh Kumar',
+        senderEmail: 'rajesh@company.com',
+        subject: 'URGENT: Rollout approval needed?',
+        preview: '@Ram please confirm the sizing before I approve?',
+        timeText: '2:00 PM',
+        unread: true,
+      }],
+      config,
+      { now: now + 4000, folder: 'Inbox' }
+    );
+    assert.equal(rEscalated.newArrivalCount, 1);
+    snap = store.getSnapshot(config, now + 4000);
+    const escalated = snap.emails.find((e) => e.id === 'p1::thread-1');
+    assert.ok(escalated, 'CC reply mentioning user must escalate to Reply tab');
+    assert.equal(escalated.involvement, 'cc_mentioned');
+    assert.equal(escalated.isPassiveLoop, false);
+
+    // rescoreAllActive repairs corrupted profile accountEmail & migrates triageVersion < TRIAGE_VERSION
+    store.state.profiles.p1.accountEmail = 'ramachandra.joshi@company.comview';
+    store.state.emails['p1::init-1'].triageVersion = 3;
+    store.state.emails['p1::init-1'].summarySource = 'openai';
+    let retriaged = false;
+    store.rescoreAllActive(
+      { ...config, summarizer: { provider: 'openai', apiKey: 'test', minScoreForLlm: 0 } },
+      now + 5000,
+      { onNeedsLlm: (e) => { if (e.id === 'p1::init-1') retriaged = true; } }
+    );
+    assert.equal(store.state.profiles.p1.accountEmail, 'ramachandra.joshi@company.com');
+    assert.equal(retriaged, true, 'triageVersion 3 must trigger re-triage on upgrade to 4');
+
+    // Boost + unboost on a CC passive email restores needsReply: false cleanly
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1', accountEmail: 'ramachandra.joshi@company.com', accountName: 'Ramachandra Joshi' },
+      [{
+        convId: 'cc-pin-test',
+        sender: 'Boss',
+        senderEmail: 'boss@company.com',
+        subject: 'Status',
+        preview: 'Dear Rajesh, please handle this.',
+        toRecipients: ['Rajesh'],
+        ccRecipients: ['You'],
+        recipientRole: 'cc',
+        timeText: '2:01 PM',
+        unread: true,
+      }],
+      config,
+      { now: now + 6000, folder: 'Inbox' }
+    );
+    assert.equal(store.state.emails['p1::cc-pin-test'].needsReply, false);
+    store.applyEmailAction('p1::cc-pin-test', 'boost', {}, now + 6100);
+    assert.equal(store.state.emails['p1::cc-pin-test'].needsReply, true);
+    store.applyEmailAction('p1::cc-pin-test', 'unboost', {}, now + 6200);
+    assert.equal(store.state.emails['p1::cc-pin-test'].needsReply, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stale replied icon on conversation thread reopens on new unread reply, preserves threadHistory, protects read state, and prunes ghost rows', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
+    const config = {
+      ...createDefaultConfig(),
+      userEmails: ['ramachandra.joshi@client.example.com'],
+      userAliases: ['Ram'],
+    };
+    const now = new Date(2026, 11, 30, 20, 15, 0, 0).getTime();
+
+    // Baseline sync with a replied thread (turn 1 already replied by user)
+    store.upsertProfileBatch(
+      { profileId: 'p-cl', name: 'ClientA', color: '#10b981', accountEmail: 'joshiramachandra.joshi@client.example.com' },
+      [{
+        convId: 'mig-conv',
+        sender: 'Ramachandra Joshi',
+        senderEmail: 'ramachandra.joshi@client.example.com',
+        subject: 'ClientA - Start - Migration',
+        preview: 'Can we keep RDP open during the cutover window?',
+        timeText: '7:00 PM',
+        unread: false,
+        replied: true,
+      }],
+      config,
+      { now: now - 3600000, folder: 'Inbox' }
+    );
+    assert.equal(store.state.profiles['p-cl'].accountEmail, 'ramachandra.joshi@client.example.com');
+    assert.equal(store.state.emails['p-cl::mig-conv'].status, 'done');
+
+    // Brand-new unread reply arrives at 8:10 PM, while Outlook STILL shows replied: true on the row!
+    const syncReply = store.upsertProfileBatch(
+      { profileId: 'p-cl', name: 'ClientA', color: '#10b981', accountEmail: 'ramachandra.joshi@client.example.com' },
+      [{
+        convId: 'mig-conv',
+        sender: 'Alex Meyer',
+        senderEmail: 'alex.meyer@vendor.example.com',
+        subject: 'ClientA - Start - Migration',
+        preview: 'I disabled RDP and restricted VPN access to the deployment server.',
+        timeText: '8:10 PM',
+        unread: true,
+        replied: true,
+      }],
+      config,
+      {
+        now,
+        folder: 'Inbox',
+        readingPane: {
+          convId: 'mig-conv',
+          subject: 'ClientA - Start - Migration',
+          bodyExcerpt: 'I disabled RDP and restricted VPN access to the deployment server.',
+          latestBodyExcerpt: 'I disabled RDP and restricted VPN access to the deployment server.',
+          toRecipients: ['Ramachandra Joshi <ramachandra.joshi@client.example.com>'],
+          ccRecipients: [],
+          recipientRole: 'to',
+          userReplied: false,
+          threadHasUserReply: true,
+          threadContext: 'Can we keep RDP open during the cutover window?',
+        },
+      }
+    );
+
+    assert.equal(syncReply.newArrivalCount, 1);
+    const rec = store.state.emails['p-cl::mig-conv'];
+    assert.equal(rec.status, 'active');
+    assert.equal(rec.replied, false);
+    assert.equal(rec.userParticipatedInThread, true);
+    assert.equal(rec.isPrimaryTo, true);
+    assert.ok(rec.threadHistory.length === 1 && rec.threadHistory[0].preview.includes('RDP open'));
+
+    const snap = store.getSnapshot(config, now);
+    const card = snap.emails.find((e) => e.id === 'p-cl::mig-conv');
+    assert.ok(card, 'reopened active-thread reply must appear in Reply tab');
+    assert.equal(card.isPrimaryTo, true);
+    assert.equal(card.userParticipatedInThread, true);
+    assert.equal(card.threadHistory, undefined, 'snapshot must omit threadHistory');
+    assert.equal(card.threadContext, undefined, 'snapshot must omit threadContext');
+    assert.ok(snap.newArrivals.some((e) => e.id === 'p-cl::mig-conv'));
+    assert.ok(snap.dueReminders.some((e) => e.id === 'p-cl::mig-conv'));
+
+    // Subsequent poll while STILL unread (and Outlook still shows stale replied: true, even if legacy repliedThreadFingerprint was empty)
+    store.state.emails['p-cl::mig-conv'].repliedThreadFingerprint = '';
+    store.upsertProfileBatch(
+      { profileId: 'p-cl', name: 'ClientA', color: '#10b981', accountEmail: 'ramachandra.joshi@client.example.com' },
+      [{
+        convId: 'mig-conv',
+        sender: 'Alex Meyer',
+        senderEmail: 'alex.meyer@vendor.example.com',
+        subject: 'ClientA - Start - Migration',
+        preview: 'I disabled RDP and restricted VPN access to the deployment server.',
+        timeText: '8:10 PM',
+        unread: true,
+        replied: true,
+      }],
+      config,
+      { now: now + 2000, folder: 'Inbox' }
+    );
+    assert.equal(store.state.emails['p-cl::mig-conv'].replied, false, 'subsequent unread poll with stale icon must stay unreplied');
+    assert.equal(store.state.emails['p-cl::mig-conv'].status, 'active', 'subsequent unread poll with stale icon must stay active');
+
+    // User reads the reply (unread -> false) while Outlook row still carries stale replied: true -> must NOT falsely resolve as replied!
+    store.upsertProfileBatch(
+      { profileId: 'p-cl', name: 'ClientA', color: '#10b981', accountEmail: 'ramachandra.joshi@client.example.com' },
+      [{
+        convId: 'mig-conv',
+        sender: 'Alex Meyer',
+        senderEmail: 'alex.meyer@vendor.example.com',
+        subject: 'ClientA - Start - Migration',
+        preview: 'I disabled RDP and restricted VPN access to the deployment server.',
+        timeText: '8:10 PM',
+        unread: false,
+        replied: true,
+      }],
+      config,
+      { now: now + 5000, folder: 'Inbox' }
+    );
+    assert.equal(store.state.emails['p-cl::mig-conv'].replied, false);
+    assert.equal(store.state.emails['p-cl::mig-conv'].status, 'active');
+
+    // Ghost fp_ record pruned & corrupted email repaired in rescoreAllActive
+    store.state.emails['p-cl::fp_deadbeef'] = {
+      id: 'p-cl::fp_deadbeef',
+      profileId: 'p-cl',
+      convId: 'fp_deadbeef',
+      sender: 'Alex Meyer - Alex.Meyer@vendor.example.com',
+      subject: '(No subject)',
+      preview: '',
+      bodyExcerpt: '',
+      timeText: '',
+      status: 'active',
+    };
+    store.state.emails['p-cl::mig-conv'].accountEmail = 'joshiramachandra.joshi@client.example.com';
+    store.rescoreAllActive(config, now + 6000);
+    assert.equal(store.state.emails['p-cl::fp_deadbeef'], undefined);
+    assert.equal(store.state.emails['p-cl::mig-conv'].accountEmail, 'ramachandra.joshi@client.example.com');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

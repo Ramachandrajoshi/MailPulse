@@ -212,6 +212,19 @@ test('bridge server enforces auth, origin policy, sync, versioning, actions, foc
     const stateAfterMute = await (await fetch(`${base}/api/state?sinceVersion=-1`, { headers })).json();
     assert.equal(stateAfterMute.counts.filtered, 1);
     assert.equal(stateAfterMute.emails.length, 0);
+    assert.equal(stateAfterMute.filtered[0].bodyExcerpt, undefined, 'snapshot should omit bodyExcerpt');
+    assert.equal(stateAfterMute.filtered[0].preview, undefined, 'snapshot should omit preview');
+
+    // 10b. Bulk dismiss-filtered clears active noise in a single call
+    const dismissFltResp = await (await fetch(`${base}/api/emails/dismiss-filtered`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    })).json();
+    assert.equal(dismissFltResp.ok, true);
+    assert.equal(dismissFltResp.dismissedCount, 1);
+    const stateAfterDismissFlt = await (await fetch(`${base}/api/state?sinceVersion=-1`, { headers })).json();
+    assert.equal(stateAfterDismissFlt.counts.filtered, 0);
 
     // 11. Teams webhook URL masking, preservation, test-teams, and auto-dispatch on important arrival
     const putTeams = await (await fetch(`${base}/api/settings`, {
@@ -250,6 +263,7 @@ test('bridge server enforces auth, origin policy, sync, versioning, actions, foc
     assert.equal(teamsCalls.length, 1);
 
     // Sync a new important email -> automatically dispatches Teams notification
+    const nowTimeText = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
     await fetch(`${base}/api/sync`, {
       method: 'POST',
       headers,
@@ -263,7 +277,7 @@ test('bridge server enforces auth, origin policy, sync, versioning, actions, foc
           senderEmail: 'cto@realclient.com',
           subject: 'Urgent architecture approval needed',
           preview: 'Can you confirm the deployment topology today?',
-          timeText: '6:55 PM',
+          timeText: nowTimeText,
           unread: true,
         }],
       }),
@@ -308,6 +322,81 @@ test('bridge server enforces auth, origin policy, sync, versioning, actions, foc
     assert.equal(recapResp.ok, true);
     assert.equal(teamsCalls.length, 3);
     assert.ok(JSON.stringify(teamsCalls[2].body).includes('Finalize Azure sizing'));
+
+    // 13. userAliases, treatCcAsFyi, and accountName propagation
+    const putAliases = await (await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        userAliases: ['Ram', 'RJ'],
+        treatCcAsFyi: true,
+      }),
+    })).json();
+    assert.equal(putAliases.ok, true);
+    assert.deepEqual(putAliases.settings.userAliases, ['ram', 'rj']);
+    assert.equal(putAliases.settings.treatCcAsFyi, true);
+
+    await fetch(`${base}/api/sync`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        profile: {
+          profileId: 'p-cc',
+          name: 'NSP',
+          color: '#10b981',
+          accountEmail: 'ramachandra.joshi@company.comview',
+          accountName: 'Ramachandra Joshi',
+          host: 'outlook.cloud.microsoft',
+        },
+        folder: 'Inbox',
+        watchingInbox: true,
+        messages: [{
+          convId: 'cc-900',
+          sender: 'VP',
+          senderEmail: 'vp@client.com',
+          subject: 'URGENT: Proposal update',
+          preview: 'Dear Rajesh, please send today.',
+          recipientRole: 'cc',
+          timeText: '6:59 PM',
+          unread: true,
+          highImportance: true,
+        }],
+      }),
+    });
+    const stateCc = await (await fetch(`${base}/api/state?sinceVersion=-1`, { headers })).json();
+    const profCc = stateCc.profiles.find((p) => p.profileId === 'p-cc');
+    assert.equal(profCc.accountEmail, 'ramachandra.joshi@company.com');
+    assert.equal(profCc.accountName, 'Ramachandra Joshi');
+    assert.ok(!stateCc.emails.some((e) => e.id === 'p-cc::cc-900'));
+    const workCc = stateCc.allUnread.find((e) => e.id === 'p-cc::cc-900');
+    assert.ok(workCc);
+    assert.equal(workCc.recipientRole, 'cc');
+    assert.equal(workCc.isPassiveLoop, true);
+
+    // Turning treatCcAsFyi off re-scores and surfaces the email in Reply tab
+    const putToggleOff = await (await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ treatCcAsFyi: false }),
+    })).json();
+    assert.equal(putToggleOff.settings.treatCcAsFyi, false);
+    const stateCcOff = await (await fetch(`${base}/api/state?sinceVersion=-1`, { headers })).json();
+    assert.ok(stateCcOff.emails.some((e) => e.id === 'p-cc::cc-900'));
+
+    // 14. userEmails setting sanitization and persistence
+    const putEmails = await (await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        userEmails: ['joshiramachandra.joshi@company.example.com', 'ram@client.example.comview'],
+        treatCcAsFyi: true,
+      }),
+    })).json();
+    assert.equal(putEmails.ok, true);
+    assert.deepEqual(putEmails.settings.userEmails, [
+      'ramachandra.joshi@company.example.com',
+      'ram@client.example.com',
+    ]);
   } finally {
     await bridge.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -1,6 +1,13 @@
 'use strict';
 
-const TRIAGE_VERSION = 3;
+const {
+  buildUserIdentity,
+  extractLatestMessageText,
+  extractPriorThreadContext,
+  analyzeInvolvement,
+} = require('./addressing');
+
+const TRIAGE_VERSION = 5;
 
 const BUILTIN_URGENT_KEYWORDS = [
   'urgent',
@@ -156,6 +163,12 @@ const WORK_SIGNAL_KEYWORDS = [
   'design',
   'migration',
   'security review',
+  'deploy',
+  'security',
+  'vpn',
+  'rdp',
+  'server',
+  'infrastructure',
 ];
 
 function detectNoise(email, config = {}) {
@@ -369,17 +382,21 @@ function analyzeEmailLocal(email, config = {}) {
   const ignoreReadEmails = config.ignoreReadEmails !== false;
 
   const lowerSender = `${sender} ${senderEmail}`.toLowerCase();
-  const combinedText = `${subject} ${preview} ${bodyExcerpt}`.toLowerCase();
-  const askText = `${subject} ${preview} ${bodyExcerpt.slice(0, 600)}`.toLowerCase();
 
   const vipSenders = Array.isArray(config.vipSenders) ? config.vipSenders : [];
   const customKeywords = Array.isArray(config.urgentKeywords) ? config.urgentKeywords : [];
   const allKeywords = [...BUILTIN_URGENT_KEYWORDS, ...customKeywords.filter(Boolean).map((k) => k.toLowerCase())];
 
   const noise = detectNoise(email, config);
+  const treatCcAsFyi = config.treatCcAsFyi !== false;
+  const inv = analyzeInvolvement(email, config);
+  const latestText = inv.latestText || '';
+  const combinedText = `${subject} ${latestText}`.toLowerCase();
+  const askText = `${subject} ${latestText.slice(0, 600)}`.toLowerCase();
+
   if (noise.isNoise && config.filterNoise !== false) {
     return {
-      summary: buildExtractiveSummary(subject, bodyExcerpt, preview, allKeywords),
+      summary: buildExtractiveSummary(subject, latestText || bodyExcerpt, latestText ? '' : preview, allKeywords),
       actionTag: 'Filtered',
       importanceScore: 5,
       priority: 'low',
@@ -391,6 +408,16 @@ function analyzeEmailLocal(email, config = {}) {
       isAutomated: true,
       isNoise: true,
       noiseReason: noise.reason,
+      recipientRole: inv.recipientRole,
+      toPosition: inv.toPosition,
+      isPrimaryTo: Boolean(inv.isPrimaryTo),
+      userParticipatedInThread: Boolean(email.userParticipatedInThread),
+      involvement: inv.involvement,
+      isPassiveLoop: false,
+      userMentioned: inv.userMentioned,
+      mentionStrength: inv.mentionStrength,
+      addressedNames: inv.addressedNames,
+      involvementReason: inv.involvementReason,
       triageVersion: TRIAGE_VERSION,
     };
   }
@@ -413,6 +440,9 @@ function analyzeEmailLocal(email, config = {}) {
   if (mentioned) {
     score += 20;
     reasons.push('@Mentioned');
+  } else if (inv.involvement === 'cc_mentioned' && inv.userMentioned) {
+    score += 20;
+    reasons.push(inv.involvementReason || 'Mentioned in CC');
   }
 
   const matchedVip = vipSenders.find((v) => v && lowerSender.includes(String(v).toLowerCase().trim()));
@@ -442,7 +472,7 @@ function analyzeEmailLocal(email, config = {}) {
     reasons.push(`Work signal: ${matchedWorkKw.slice(0, 2).join(', ')}`);
   }
 
-  const hasQuestionMark = /\?/.test(subject) || /\?/.test(preview) || /\?/.test(bodyExcerpt.slice(0, 500));
+  const hasQuestionMark = /\?/.test(subject) || /\?/.test(latestText.slice(0, 500));
   const matchedAskPhrase = ASK_PHRASES.find((p) => askText.includes(p));
   const hasAsk = Boolean(hasQuestionMark || matchedAskPhrase);
   if (hasAsk) {
@@ -461,6 +491,19 @@ function analyzeEmailLocal(email, config = {}) {
     reasons.push('Already replied');
   }
 
+  const participated = Boolean(email.userParticipatedInThread);
+  if (!replied && inv.isPrimaryTo) {
+    score += 15;
+    reasons.push(inv.toCount === 1 ? 'Direct email to you' : 'Primary recipient (To #1)');
+  } else if (!replied && inv.recipientRole === 'to') {
+    score += 8;
+    reasons.push('Direct recipient (To)');
+  }
+  if (!replied && participated) {
+    score += 15;
+    reasons.push('Active thread reply');
+  }
+
   score = Math.max(0, Math.min(100, Math.round(score)));
 
   let priority = 'low';
@@ -468,11 +511,11 @@ function analyzeEmailLocal(email, config = {}) {
   else if (score >= 50) priority = 'high';
   else if (score >= 25) priority = 'normal';
 
-  const needsReply = replied
+  let needsReply = replied
     ? false
     : (!unread && ignoreReadEmails && !email.boosted)
       ? false
-      : (flagged || (!isAutomated && (hasAsk || highImportance || mentioned || score >= 55)));
+      : (flagged || (!isAutomated && (hasAsk || highImportance || mentioned || (inv.involvement === 'cc_mentioned' && inv.userMentioned) || inv.isPrimaryTo || (participated && score >= 50) || score >= 55)));
 
   let actionTag = 'FYI';
   if (replied) {
@@ -483,7 +526,7 @@ function analyzeEmailLocal(email, config = {}) {
     actionTag = 'Deadline / Urgent';
   } else if (flagged) {
     actionTag = 'Flagged';
-  } else if (mentioned) {
+  } else if (mentioned || (inv.involvement === 'cc_mentioned' && inv.userMentioned)) {
     actionTag = 'Mentioned';
   } else if (hasAsk) {
     actionTag = 'Reply requested';
@@ -491,11 +534,34 @@ function analyzeEmailLocal(email, config = {}) {
     actionTag = 'Review & reply';
   }
 
+  const effectivePassive = Boolean(treatCcAsFyi && inv.isPassiveLoop && !flagged && !email.boosted);
+  if (effectivePassive && !replied) {
+    needsReply = false;
+    if (inv.involvement === 'self_sent') {
+      score = Math.min(score, 20);
+      priority = 'low';
+      actionTag = 'Sent by you';
+    } else {
+      score = Math.min(score, 44);
+      priority = 'normal';
+      actionTag = inv.involvement === 'cc_fyi'
+        ? 'CC · FYI'
+        : inv.involvement === 'other_addressed'
+          ? 'FYI · In loop'
+          : 'FYI';
+    }
+    if (inv.involvementReason) {
+      reasons.unshift(inv.involvementReason);
+    }
+  }
+
   const urgencyReason = replied
     ? 'Already replied'
-    : buildUrgencyReason(reasons, actionTag, priority, false, '');
+    : effectivePassive && inv.involvementReason
+      ? inv.involvementReason
+      : buildUrgencyReason(reasons, actionTag, priority, false, '');
 
-  const summary = buildExtractiveSummary(subject, bodyExcerpt, preview, allKeywords);
+  const summary = buildExtractiveSummary(subject, latestText, '', allKeywords);
 
   return {
     summary,
@@ -510,6 +576,16 @@ function analyzeEmailLocal(email, config = {}) {
     isAutomated,
     isNoise: false,
     noiseReason: '',
+    recipientRole: inv.recipientRole,
+    toPosition: inv.toPosition,
+    isPrimaryTo: Boolean(inv.isPrimaryTo),
+    userParticipatedInThread: participated,
+    involvement: inv.involvement,
+    isPassiveLoop: effectivePassive,
+    userMentioned: inv.userMentioned,
+    mentionStrength: inv.mentionStrength,
+    addressedNames: inv.addressedNames,
+    involvementReason: inv.involvementReason,
     triageVersion: TRIAGE_VERSION,
   };
 }
@@ -534,35 +610,76 @@ function parseJsonLoose(text) {
 }
 
 function buildLlmPrompt(email, localResult, config = {}) {
-  const body = cleanWhitespace(email.bodyExcerpt || email.preview).slice(0, 1400);
+  const identity = buildUserIdentity(email, config);
+  const latestText = extractLatestMessageText(email.bodyExcerpt, email.preview, email.latestBodyExcerpt);
+  const priorThreadContext = extractPriorThreadContext(
+    email.bodyExcerpt,
+    latestText,
+    email.threadHistory,
+    email.threadContext
+  );
+  const body = cleanWhitespace(latestText || email.preview).slice(0, 1400);
+  const latestPreview = cleanWhitespace(email.preview).slice(0, 400);
   const roleContext = cleanWhitespace(config.userRoleContext) ||
     'Solution Architect — prioritize real customer/client emails, presales/RFP/opportunity discussions, project or technical architecture queries, escalations, and direct official requests from colleagues.';
   const cats = Array.isArray(email.categories) && email.categories.length > 0 ? email.categories.join(', ') : 'none';
+  const toList = Array.isArray(email.toRecipients) && email.toRecipients.length > 0 ? email.toRecipients.slice(0, 8).join(', ') : 'unknown';
+  const ccList = Array.isArray(email.ccRecipients) && email.ccRecipients.length > 0 ? email.ccRecipients.slice(0, 8).join(', ') : 'none';
+  const userNames = Array.from(identity.fullNames);
+  const userEmails = identity.emails instanceof Set ? Array.from(identity.emails) : (identity.accountEmail ? [identity.accountEmail] : []);
+  const userIdentityLine = identity.hasIdentity
+    ? `names=[${userNames.join(', ') || 'none'}], aliases=[${identity.aliases.join(', ') || 'none'}], emails=[${userEmails.join(', ') || 'none'}]`
+    : 'unknown';
+  const addressedNames = Array.isArray(localResult.addressedNames) && localResult.addressedNames.length > 0
+    ? localResult.addressedNames.join(', ')
+    : 'none';
+  const toPositionLabel = localResult.isPrimaryTo
+    ? '1st/primary in To'
+    : (Number.isInteger(localResult.toPosition) && localResult.toPosition >= 0 ? `#${localResult.toPosition + 1} in To` : 'unknown');
+
   return [
     'You are an executive email triage assistant filtering noise aggressively so the user is only reminded about genuinely important work.',
     `User role & triage criteria: ${roleContext}`,
     '',
     'Classification rules:',
-    '- Mark "shouldIgnore": true and "category": "noise" (with "importanceScore" <= 15 and "needsReply": false) for ANY promotion, ad, newsletter, PR/industry association blast, webinar invite, Microsoft Teams notification, SharePoint alert, automated meeting bot recap (Read AI, Otter, Fireflies), calendar reminder, or security/quarantine digest.',
-    '- Mark "shouldIgnore": false and "category": "work_action" (with "needsReply": true and "importanceScore" >= 60) for real customer/client emails, project or technical architecture queries, presales/RFP/opportunity discussions, approvals, or direct colleague requests needing a response.',
-    '- Mark "shouldIgnore": false and "category": "work_fyi" for genuine official company/project updates that do not require a reply.',
+    '- Mark "shouldIgnore": true and "category": "noise" (with "importanceScore" <= 15, "needsReply": false, "addressedToUser": false) for ANY promotion, ad, newsletter, PR/industry association blast, webinar invite, Microsoft Teams notification, SharePoint alert, automated meeting bot recap (Read AI, Otter, Fireflies), calendar reminder, or security/quarantine digest.',
+    '- Mark "shouldIgnore": false, "category": "work_fyi", "addressedToUser": false, "needsReply": false, and "importanceScore" <= 40 when:',
+    '  * The user is only in CC and NOT directly asked or @mentioned in the latest message.',
+    '  * The latest message explicitly greets/addresses someone else (e.g. "Dear Rajesh,", "Dear Ivana,") and does not ask THIS user to act.',
+    '  * The latest message is a group/broadcast greeting (e.g. "Dear all,", "Hi Team,") without directly asking THIS user.',
+    '  * The user is only mentioned in third-person narrative (e.g. "I spoke with Ram yesterday; Rajesh please quote").',
+    '  * The email says FYI / no action needed / keeping you in the loop.',
+    '- Ignore quoted history and signatures when deciding whether a CC user is mentioned.',
+    '- IMPORTANT: Direct replies where the user is 1st/primary in To OR previously participated in the conversation thread — even WITHOUT a greeting, name, or "?" — ARE "addressedToUser": true and should be scored >= 60 ("work_action" or important direct reply) when they communicate technical decisions, security/access changes, timelines, or follow-ups relevant to the user\'s work. Use "Prior thread context" strictly as background to understand what the latest reply is about.',
+    '- Mark "shouldIgnore": false, "category": "work_action", "addressedToUser": true (with "needsReply": true and "importanceScore" >= 60) for real customer/client emails, project or technical architecture queries, presales/RFP/opportunity discussions, approvals, or direct colleague requests needing THIS user to respond.',
     '',
     'Return ONLY a valid JSON object with keys:',
     '- "summary": concise 1-sentence summary (max 170 chars), focus on what is being asked or decided.',
-    '- "actionTag": short 2-3 word label (e.g. "Approval needed", "Customer query", "Reply requested", "FYI", "Filtered").',
+    '- "actionTag": short 2-3 word label (e.g. "Approval needed", "Customer query", "Reply requested", "CC · FYI", "FYI · In loop", "FYI", "Filtered").',
     '- "needsReply": boolean.',
+    '- "addressedToUser": boolean.',
     '- "importanceScore": integer 0 to 100.',
     '- "shouldIgnore": boolean.',
     '- "category": "work_action" | "work_fyi" | "noise".',
-    '- "reason": concise explanation of WHY this email is urgent/important or why it can be ignored (max 140 chars).',
+    '- "reason": concise explanation of WHY this email is urgent/important or why it is FYI/ignored (max 140 chars).',
     '',
+    `User identity: ${userIdentityLine}`,
+    `User emails: ${userEmails.length > 0 ? userEmails.join(', ') : 'none'}`,
+    `Recipient role: ${localResult.recipientRole || email.recipientRole || 'unknown'}`,
+    `To position: ${toPositionLabel}`,
+    `Active thread participation: ${Boolean(email.userParticipatedInThread || localResult.userParticipatedInThread)}`,
+    `To: ${toList}`,
+    `Cc: ${ccList}`,
+    `Addressing analysis: involvement=${localResult.involvement || 'unknown'}, userMentioned=${Boolean(localResult.userMentioned)}, addressedNames=[${addressedNames}], reason=${localResult.involvementReason || 'none'}`,
     `From: ${email.sender || 'Unknown'} ${email.senderEmail ? `<${email.senderEmail}>` : ''}`,
     `Subject: ${email.subject || '(no subject)'}`,
     `Received: ${email.receivedDisplay || email.timeText || 'unknown'}`,
     `Outlook categories: ${cats}`,
     `Flags: unread=${Boolean(email.unread)}, flagged=${Boolean(email.flagged)}, highImportance=${Boolean(email.highImportance)}, mentioned=${Boolean(email.mentioned)}, replied=${Boolean(email.replied)}`,
     `Heuristic baseline score: ${localResult.importanceScore}`,
-    `Content: ${body || '(no preview)'}`,
+    `Latest preview: ${latestPreview || '(none)'}`,
+    `Latest body: ${body || '(no preview)'}`,
+    `Prior thread context (background only): ${priorThreadContext || '(none)'}`,
   ].join('\n');
 }
 
@@ -592,19 +709,55 @@ function mergeLlmOutput(parsed, localResult, provider, email = {}, config = {}) 
 
   const lowerSender = `${email.sender || ''} ${email.senderEmail || ''}`.toLowerCase();
   const vipSenders = Array.isArray(config.vipSenders) ? config.vipSenders : [];
-  const isProtected = Boolean(email.flagged || email.boosted || vipSenders.some((v) => v && lowerSender.includes(String(v).toLowerCase().trim())));
+  const isManualOverride = Boolean(email.flagged || email.boosted);
+  const isProtected = Boolean(isManualOverride || vipSenders.some((v) => v && lowerSender.includes(String(v).toLowerCase().trim())));
 
   const llmCategory = typeof parsed.category === 'string' ? parsed.category.trim().toLowerCase() : '';
   const shouldIgnore = !isProtected && config.filterNoise !== false && (parsed.shouldIgnore === true || llmCategory === 'noise');
 
   let isNoise = false;
   let noiseReason = '';
+  let isPassiveLoop = Boolean(localResult.isPassiveLoop && !isManualOverride);
+  const treatCcAsFyi = config.treatCcAsFyi !== false;
+
   if (shouldIgnore) {
     isNoise = true;
     noiseReason = reason || 'Filtered by AI';
     needsReply = false;
     score = Math.min(score, 15);
     actionTag = 'Filtered';
+    isPassiveLoop = false;
+  } else if (treatCcAsFyi && !isManualOverride && !email.replied) {
+    const noMentionAtAll = !localResult.userMentioned && !email.mentioned && localResult.mentionStrength !== 'weak';
+    if (localResult.involvement === 'cc_fyi' && noMentionAtAll) {
+      needsReply = false;
+      score = Math.min(score, 44);
+      isPassiveLoop = true;
+      actionTag = 'CC · FYI';
+    } else if (localResult.involvement === 'other_addressed' && noMentionAtAll) {
+      needsReply = false;
+      score = Math.min(score, 44);
+      isPassiveLoop = true;
+      actionTag = 'FYI · In loop';
+    } else if (localResult.involvement === 'self_sent') {
+      needsReply = false;
+      score = Math.min(score, 20);
+      isPassiveLoop = true;
+      actionTag = 'Sent by you';
+    } else if (parsed.addressedToUser === false || (llmCategory === 'work_fyi' && localResult.isPassiveLoop)) {
+      isPassiveLoop = true;
+      needsReply = false;
+      score = Math.min(score, 44);
+      if (localResult.involvement === 'cc_fyi') actionTag = 'CC · FYI';
+      else if (localResult.involvement === 'other_addressed') actionTag = 'FYI · In loop';
+      else if (!/fyi|sent by you/i.test(actionTag)) actionTag = 'FYI';
+    } else if (llmCategory === 'work_action' && needsReply) {
+      isPassiveLoop = false;
+      score = Math.max(score, 55);
+    } else if (!isPassiveLoop && (localResult.isPrimaryTo || email.userParticipatedInThread) && parsed.addressedToUser === true && score >= 55) {
+      isPassiveLoop = false;
+      if (parsed.needsReply !== false) needsReply = true;
+    }
   } else if (llmCategory === 'work_action' && needsReply && !email.replied) {
     score = Math.max(score, 55);
   }
@@ -619,10 +772,14 @@ function mergeLlmOutput(parsed, localResult, provider, email = {}, config = {}) 
     ? [reason, ...localResult.reasons.filter((r) => r !== reason)].slice(0, 5)
     : localResult.reasons;
 
-  const nextPriority = priorityFromScore(score);
+  const nextPriority = isPassiveLoop && !isNoise && !email.replied
+    ? (localResult.involvement === 'self_sent' ? 'low' : 'normal')
+    : priorityFromScore(score);
   const urgencyReason = email.replied
     ? 'Already replied'
-    : buildUrgencyReason(reasons, actionTag, nextPriority, isNoise, noiseReason);
+    : (isPassiveLoop && !reason && localResult.involvementReason)
+      ? localResult.involvementReason
+      : buildUrgencyReason(reasons, actionTag, nextPriority, isNoise, noiseReason);
 
   return {
     ...localResult,
@@ -636,6 +793,15 @@ function mergeLlmOutput(parsed, localResult, provider, email = {}, config = {}) 
     source: provider,
     isNoise,
     noiseReason,
+    recipientRole: localResult.recipientRole || email.recipientRole || 'unknown',
+    toPosition: Number.isInteger(localResult.toPosition) ? localResult.toPosition : -1,
+    isPrimaryTo: Boolean(localResult.isPrimaryTo),
+    userParticipatedInThread: Boolean(email.userParticipatedInThread || localResult.userParticipatedInThread),
+    involvement: localResult.involvement || 'direct_unknown',
+    isPassiveLoop,
+    userMentioned: Boolean(localResult.userMentioned),
+    mentionStrength: localResult.mentionStrength || 'none',
+    addressedNames: Array.isArray(localResult.addressedNames) ? localResult.addressedNames : [],
     triageVersion: TRIAGE_VERSION,
     llmError: undefined,
   };
