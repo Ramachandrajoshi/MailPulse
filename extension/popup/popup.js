@@ -106,9 +106,7 @@
     selectedColor = cfg.profileColor || C.PROFILE_COLORS[0].hex;
     $('bridgeUrl').value = cfg.bridgeUrl || C.DEFAULT_BRIDGE_URL;
     $('bridgeToken').value = cfg.bridgeToken || '';
-    $('widgetEnabled').checked = cfg.widgetEnabled !== false;
     $('desktopNotifications').checked = cfg.desktopNotifications !== false;
-    $('widgetPosition').value = cfg.widgetPosition || 'bottom-right';
     renderSwatches();
 
     renderConnectionBadge(res.connection?.status || 'unconfigured');
@@ -147,6 +145,8 @@
 
     $('userRoleContext').value = s.userRoleContext || '';
     $('filterNoise').checked = s.filterNoise !== false;
+    $('ignoreReadEmails').checked = s.ignoreReadEmails !== false;
+    $('maxEmailAgeHours').value = String(s.maxEmailAgeHours ?? 24);
     $('vipSenders').value = (s.vipSenders || []).join(', ');
     $('ignoredSenders').value = (s.ignoredSenders || []).join(', ');
     $('urgentKeywords').value = (s.urgentKeywords || []).join(', ');
@@ -175,6 +175,8 @@
     return {
       userRoleContext: $('userRoleContext').value.trim(),
       filterNoise: $('filterNoise').checked,
+      ignoreReadEmails: $('ignoreReadEmails').checked,
+      maxEmailAgeHours: Number($('maxEmailAgeHours').value) || 24,
       vipSenders: $('vipSenders').value,
       ignoredSenders: $('ignoredSenders').value,
       urgentKeywords: $('urgentKeywords').value,
@@ -266,9 +268,7 @@
           profileColor: selectedColor,
           bridgeUrl: $('bridgeUrl').value.trim(),
           bridgeToken: $('bridgeToken').value.trim(),
-          widgetEnabled: $('widgetEnabled').checked,
           desktopNotifications: $('desktopNotifications').checked,
-          widgetPosition: $('widgetPosition').value,
         },
       });
       if (res.ok) {

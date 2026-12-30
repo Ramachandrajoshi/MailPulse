@@ -44,6 +44,8 @@ function createDefaultConfig() {
     ignoredSenders: [],
     urgentKeywords: [],
     filterNoise: true,
+    ignoreReadEmails: true,
+    maxEmailAgeHours: 24,
     userRoleContext: DEFAULT_ROLE_CONTEXT,
     reminderIntervals: {
       critical: 15,
@@ -116,6 +118,8 @@ function normalizeConfig(raw, fallback = createDefaultConfig()) {
     ignoredSenders: normalizeStringList(src.ignoredSenders !== undefined ? src.ignoredSenders : fallback.ignoredSenders),
     urgentKeywords: normalizeStringList(src.urgentKeywords !== undefined ? src.urgentKeywords : fallback.urgentKeywords),
     filterNoise: typeof src.filterNoise === 'boolean' ? src.filterNoise : fallback.filterNoise,
+    ignoreReadEmails: typeof src.ignoreReadEmails === 'boolean' ? src.ignoreReadEmails : fallback.ignoreReadEmails,
+    maxEmailAgeHours: clampInt(src.maxEmailAgeHours, 1, 720, fallback.maxEmailAgeHours),
     userRoleContext: typeof src.userRoleContext === 'string' && src.userRoleContext.trim()
       ? src.userRoleContext.trim().slice(0, 800)
       : fallback.userRoleContext,
@@ -207,6 +211,8 @@ function getPublicSettings(config) {
     ignoredSenders: [...(config.ignoredSenders || [])],
     urgentKeywords: [...(config.urgentKeywords || [])],
     filterNoise: config.filterNoise !== false,
+    ignoreReadEmails: config.ignoreReadEmails !== false,
+    maxEmailAgeHours: config.maxEmailAgeHours ?? 24,
     userRoleContext: config.userRoleContext || DEFAULT_ROLE_CONTEXT,
     reminderIntervals: {
       critical: config.reminderIntervals?.critical ?? 15,
@@ -281,6 +287,8 @@ function updateSettings(current, patch) {
     ignoredSenders: p.ignoredSenders !== undefined ? p.ignoredSenders : current.ignoredSenders,
     urgentKeywords: p.urgentKeywords !== undefined ? p.urgentKeywords : current.urgentKeywords,
     filterNoise: typeof p.filterNoise === 'boolean' ? p.filterNoise : current.filterNoise,
+    ignoreReadEmails: typeof p.ignoreReadEmails === 'boolean' ? p.ignoreReadEmails : current.ignoreReadEmails,
+    maxEmailAgeHours: p.maxEmailAgeHours !== undefined ? p.maxEmailAgeHours : current.maxEmailAgeHours,
     userRoleContext: typeof p.userRoleContext === 'string' ? p.userRoleContext : current.userRoleContext,
     reminderIntervals: p.reminderIntervals !== undefined
       ? { ...current.reminderIntervals, ...p.reminderIntervals }

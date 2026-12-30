@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "MailPulse — Multi-Account Outlook Assistant",
   "version": "1.0.0",
-  "description": "Continuously monitors logged-in Outlook Web tabs across Edge profiles, summarizes important emails, and reminds you from a small corner widget. Zero tenant permissions required.",
+  "description": "Continuously monitors logged-in Outlook Web tabs across Edge profiles, summarizes important emails, and feeds them to the MailPulse desktop widget. Zero tenant permissions required.",
   "permissions": [
     "storage",
     "alarms",
@@ -58,18 +58,6 @@
         "shared/constants.js",
         "content/outlook-parser.js",
         "content/outlook-watcher.js"
-      ],
-      "run_at": "document_idle",
-      "all_frames": false
-    },
-    {
-      "matches": [
-        "http://*/*",
-        "https://*/*"
-      ],
-      "js": [
-        "shared/constants.js",
-        "content/corner-widget.js"
       ],
       "run_at": "document_idle",
       "all_frames": false

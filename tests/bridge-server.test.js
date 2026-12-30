@@ -139,11 +139,22 @@ test('bridge server enforces auth, origin policy, sync, versioning, actions, foc
       headers,
       body: JSON.stringify({
         urgentKeywords: ['hotfix'],
+        ignoreReadEmails: false,
+        maxEmailAgeHours: 48,
         summarizer: { provider: 'openai', apiKey: '' },
       }),
     })).json();
     assert.equal(put2.settings.summarizer.hasApiKey, true);
     assert.equal(put2.settings.summarizer.apiKeyMasked, '****9876');
+    assert.equal(put2.settings.ignoreReadEmails, false);
+    assert.equal(put2.settings.maxEmailAgeHours, 48);
+
+    // Reset ignoreReadEmails back to default true for subsequent checks
+    await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ ignoreReadEmails: true, maxEmailAgeHours: 24 }),
+    });
 
     // 8. Action endpoint marks email done
     const actionResp = await (await fetch(`${base}/api/emails/${encodeURIComponent('p1::c100')}/action`, {
@@ -260,7 +271,10 @@ test('bridge server enforces auth, origin policy, sync, versioning, actions, foc
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(teamsCalls.length, 2);
     assert.equal(teamsCalls[1].body.type, 'message');
-    assert.ok(JSON.stringify(teamsCalls[1].body).includes('Customer CTO'));
+    const serializedCard = JSON.stringify(teamsCalls[1].body);
+    assert.ok(serializedCard.includes('Customer CTO'));
+    assert.ok(serializedCard.includes('Received'));
+    assert.ok(serializedCard.includes('Why urgent') || serializedCard.includes('Why important'));
 
     // 12. Daily Goals CRUD, scorecard in /api/state, and send-recap to Teams
     const addGoal = await (await fetch(`${base}/api/goals`, {

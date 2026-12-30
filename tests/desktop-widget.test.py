@@ -33,6 +33,19 @@ class DesktopWidgetHelpersTest(unittest.TestCase):
         self.assertEqual(widget.format_wait(150), "2h")
         self.assertEqual(widget.format_wait(60 * 24 * 2), "2d")
 
+    def test_format_received_card_time_and_reason(self) -> None:
+        email = {
+            "receivedDisplay": "Today, 3:01 PM",
+            "timeText": "3:01 PM",
+            "waitingMinutes": 14,
+            "urgencyReason": "High importance · Direct question / request",
+        }
+        self.assertEqual(widget.format_received_time(email), "Today, 3:01 PM")
+        self.assertEqual(widget.format_card_time(email, "active"), "Today, 3:01 PM · 14m")
+        self.assertEqual(widget.format_card_time({"waitingMinutes": 14}, "active"), "14m")
+        self.assertEqual(widget.format_urgency_reason(email), "High importance · Direct question / request")
+        self.assertEqual(widget.format_urgency_reason({"reasons": ["VIP", "Keyword: urgent"]}), "VIP · Keyword: urgent")
+
     def test_format_snooze_remaining(self) -> None:
         now_ms = 1_700_000_000_000.0
         self.assertEqual(widget.format_snooze_remaining(now_ms + 15 * 60_000, now_ms=now_ms), "in 15m")
@@ -337,12 +350,21 @@ class WidgetStabilityAndMonitorTest(unittest.TestCase):
             self.assertEqual(str(app._tab_buttons["needsReply"]), tab_id)
             self.assertEqual(str(app._email_card_refs["p1::c1"]["outer"]), outer_id)
 
-            # Minute tick updates ONLY the time label in place
+            # Minute tick updates ONLY the time label in place (including receivedDisplay prefix)
+            st1_recv = _sample_state(version=1, waiting_minutes=14)
+            st1_recv["emails"][0]["receivedDisplay"] = "Today, 3:01 PM"
+            st1_recv["emails"][0]["urgencyReason"] = "High importance · Approval needed"
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st1_recv})
+            outer_id = str(app._email_card_refs["p1::c1"]["outer"])
+            time_id = str(app._email_card_refs["p1::c1"]["time_lbl"])
+
             st2 = _sample_state(version=2, waiting_minutes=15)
+            st2["emails"][0]["receivedDisplay"] = "Today, 3:01 PM"
+            st2["emails"][0]["urgencyReason"] = "High importance · Approval needed"
             app._handle_poll_result({"ok": True, "status": "connected", "data": st2})
             self.assertEqual(str(app._email_card_refs["p1::c1"]["outer"]), outer_id)
             self.assertEqual(str(app._email_card_refs["p1::c1"]["time_lbl"]), time_id)
-            self.assertEqual(app._email_card_refs["p1::c1"]["time_lbl"].cget("text"), "15m")
+            self.assertEqual(app._email_card_refs["p1::c1"]["time_lbl"].cget("text"), "Today, 3:01 PM · 15m")
 
             # Notice show/clear and pin toggle leave cards intact
             app._show_notice("Saved!")

@@ -119,6 +119,7 @@ test('snooze suppresses reminder until expiry and respects cadence intervals', (
       id: 'a::1',
       priority: 'critical',
       importanceScore: 90,
+      unread: true,
       needsReply: true,
       status: 'active',
       firstSeenAt: t0,
@@ -129,6 +130,7 @@ test('snooze suppresses reminder until expiry and respects cadence intervals', (
       id: 'b::2',
       priority: 'high',
       importanceScore: 65,
+      unread: true,
       needsReply: true,
       status: 'active',
       firstSeenAt: t0,
@@ -159,7 +161,7 @@ test('baseline sync does not flood newArrivals, but subsequent normal unread ema
   try {
     const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
     const config = createDefaultConfig();
-    const t0 = 1_700_000_000_000;
+    const t0 = new Date(2026, 11, 30, 18, 15, 0, 0).getTime();
 
     // 1. Initial baseline sync with an existing normal unread email -> NO new arrival alert
     const res1 = store.upsertProfileBatch(
@@ -170,7 +172,7 @@ test('baseline sync does not flood newArrivals, but subsequent normal unread ema
         senderEmail: 'old@example.com',
         subject: 'Old status note',
         preview: 'Everything is running smoothly.',
-        timeText: 'Yesterday',
+        timeText: '10:00 AM',
         unread: true,
       }],
       config,
@@ -201,7 +203,7 @@ test('baseline sync does not flood newArrivals, but subsequent normal unread ema
           senderEmail: 'old@example.com',
           subject: 'Old status note',
           preview: 'Everything is running smoothly.',
-          timeText: 'Yesterday',
+          timeText: '10:00 AM',
           unread: true,
         },
       ],
@@ -319,15 +321,14 @@ test('separates filtered noise, holds pendingLlmTriage before alerting, and auto
   }
 });
 
-test('reading an FYI email clears it automatically, while needsReply stays until replied or marked done', () => {
+test('reading an FYI email clears it automatically, while unread needsReply stays until read or replied', () => {
   const dir = makeTempDir();
   try {
     const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
     const config = createDefaultConfig();
-    const t0 = 1_700_000_000_000;
+    const t0 = new Date(2026, 11, 30, 10, 10, 0, 0).getTime();
 
-    // Baseline sync with an unread FYI email (high score from keywords/importance, but needsReply=false)
-    // and an unread needsReply email.
+    // Baseline sync with an unread FYI email and an unread needsReply email.
     store.upsertProfileBatch(
       { profileId: 'p1', name: 'Work', color: '#6366f1' },
       [
@@ -362,9 +363,9 @@ test('reading an FYI email clears it automatically, while needsReply stays until
     const snapUnread = store.getSnapshot(config, t0 + 1000);
     assert.equal(snapUnread.counts.unread, 2);
     assert.ok(snapUnread.emails.some((e) => e.id === 'p1::fyi-1'), 'unread high-priority FYI shows while unread');
-    assert.ok(snapUnread.emails.some((e) => e.id === 'p1::ask-1'), 'needsReply email shows');
+    assert.ok(snapUnread.emails.some((e) => e.id === 'p1::ask-1'), 'unread needsReply email shows');
 
-    // User reads BOTH emails in Edge (unread -> false, replied still false)
+    // User reads BOTH emails in Edge (ignoreReadEmails=true by default) -> both clear!
     store.upsertProfileBatch(
       { profileId: 'p1', name: 'Work', color: '#6366f1' },
       [
@@ -393,14 +394,23 @@ test('reading an FYI email clears it automatically, while needsReply stays until
       config,
       { now: t0 + 2000 }
     );
-    // Keep fyi-1 as needsReply: false (as LLM would)
     store.state.emails['p1::fyi-1'].needsReply = false;
     store.state.emails['p1::fyi-1'].priority = 'high';
 
-    const snapRead = store.getSnapshot(config, t0 + 2000);
-    assert.equal(snapRead.counts.unread, 0, 'both are read now');
-    assert.ok(!snapRead.emails.some((e) => e.id === 'p1::fyi-1'), 'read FYI email must auto-clear from Reply');
-    assert.ok(snapRead.emails.some((e) => e.id === 'p1::ask-1'), 'read needsReply email MUST stay in Reply until replied/done');
+    const snapReadDefault = store.getSnapshot(config, t0 + 2000);
+    assert.equal(snapReadDefault.counts.unread, 0, 'both are read now');
+    assert.ok(!snapReadDefault.emails.some((e) => e.id === 'p1::fyi-1'), 'read FYI email must auto-clear');
+    assert.ok(!snapReadDefault.emails.some((e) => e.id === 'p1::ask-1'), 'read email must auto-clear when ignoreReadEmails=true');
+
+    // When ignoreReadEmails=false (opt-out), read needsReply email stays until replied/done
+    const optOutCfg = { ...config, ignoreReadEmails: false };
+    store.rescoreAllActive(optOutCfg, t0 + 2500);
+    // Keep fyi-1 as simulated LLM work_fyi (needsReply: false)
+    store.state.emails['p1::fyi-1'].needsReply = false;
+    store.state.emails['p1::fyi-1'].priority = 'high';
+    const snapOptOut = store.getSnapshot(optOutCfg, t0 + 2500);
+    assert.ok(!snapOptOut.emails.some((e) => e.id === 'p1::fyi-1'), 'read FYI email stays cleared');
+    assert.ok(snapOptOut.emails.some((e) => e.id === 'p1::ask-1'), 'read needsReply stays when ignoreReadEmails=false');
 
     // Now user replies to ask-1 in Outlook (replied -> true) -> auto-completes!
     store.upsertProfileBatch(
@@ -417,12 +427,138 @@ test('reading an FYI email clears it automatically, while needsReply stays until
           replied: true,
         },
       ],
-      config,
+      optOutCfg,
       { now: t0 + 3000 }
     );
-    const snapReplied = store.getSnapshot(config, t0 + 3000);
+    const snapReplied = store.getSnapshot(optOutCfg, t0 + 3000);
     assert.ok(!snapReplied.emails.some((e) => e.id === 'p1::ask-1'), 'replied email must auto-clear');
     assert.equal(store.state.emails['p1::ask-1'].status, 'done');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ignores old scrolled emails, new-folder baseline, already-replied on first sight, timeText rollover, and migrates legacy state', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
+    const config = createDefaultConfig();
+    // Wed Dec 30, 2026 19:00 local
+    const now = new Date(2026, 11, 30, 19, 0, 0, 0).getTime();
+
+    // 1. Baseline Inbox sync with one fresh unread email
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'NSP', color: '#6366f1' },
+      [{
+        convId: 'fresh-1',
+        sender: 'Sarah',
+        senderEmail: 'sarah@client.com',
+        subject: 'Rollout approval',
+        preview: 'Can you approve the rollout today?',
+        timeText: '6:55 PM',
+        unread: true,
+      }],
+      config,
+      { now, folder: 'Inbox' }
+    );
+
+    // 2. Scroll reveals old unread email (10/7/2026) and already-replied email -> NEVER alert!
+    const llmQueued = [];
+    const scrollRes = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'NSP', color: '#6366f1' },
+      [
+        {
+          convId: 'old-1',
+          sender: 'Old Client',
+          senderEmail: 'old@client.com',
+          subject: 'URGENT: Old proposal',
+          preview: 'Please review ASAP',
+          timeText: '10/7/2026',
+          unread: true,
+        },
+        {
+          convId: 'replied-1',
+          sender: 'Colleague',
+          senderEmail: 'col@company.com',
+          subject: 'Quick question?',
+          preview: 'Can you send the deck?',
+          timeText: '6:58 PM',
+          unread: true,
+          replied: true,
+        },
+      ],
+      config,
+      { now: now + 5000, folder: 'Inbox', onNeedsLlm: (e) => llmQueued.push(e.id) }
+    );
+    assert.equal(scrollRes.newArrivalCount, 0);
+    assert.equal(llmQueued.length, 0);
+    assert.equal(store.state.emails['p1::replied-1'].status, 'done');
+    assert.equal(store.state.emails['p1::replied-1'].resolvedAt, null, 'must not inflate repliedToday');
+
+    const snapAfterScroll = store.getSnapshot(config, now + 5000);
+    assert.equal(snapAfterScroll.newArrivals.length, 0);
+    assert.equal(snapAfterScroll.emails.length, 1);
+    assert.equal(snapAfterScroll.emails[0].id, 'p1::fresh-1');
+    assert.equal(snapAfterScroll.goalScorecard.repliedToday, 0);
+
+    // 3. Opening a newly visited folder establishes its own baseline (no arrival flood)
+    const folderRes = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'NSP', color: '#6366f1' },
+      [{
+        convId: 'sub-1',
+        sender: 'Boss',
+        senderEmail: 'boss@company.com',
+        subject: 'Subfolder urgent item',
+        preview: 'Please review ASAP',
+        timeText: '6:59 PM',
+        unread: true,
+      }],
+      config,
+      { now: now + 6000, folder: 'Client Projects' }
+    );
+    assert.equal(folderRes.isFirstInboxSync, true);
+    assert.equal(folderRes.newArrivalCount, 0);
+
+    // 4. Outlook midnight rollover: "6:55 PM" reformats to "Wed 6:55 PM" with same preview -> NO false replyArrived
+    const rolloverRes = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'NSP', color: '#6366f1' },
+      [{
+        convId: 'fresh-1',
+        sender: 'Sarah',
+        senderEmail: 'sarah@client.com',
+        subject: 'Rollout approval',
+        preview: 'Can you approve the rollout today?',
+        timeText: 'Wed 6:55 PM',
+        unread: true,
+      }],
+      config,
+      { now: now + 7000, folder: 'Inbox' }
+    );
+    assert.equal(rolloverRes.newArrivalCount, 0);
+
+    // 5. Legacy record without receivedAt is migrated using lastSeenAt/firstSeenAt during rescoreAllActive
+    store.state.emails['p1::legacy-old'] = {
+      id: 'p1::legacy-old',
+      profileId: 'p1',
+      profileName: 'NSP',
+      convId: 'legacy-old',
+      sender: 'Legacy',
+      subject: 'Old urgent email',
+      preview: 'Please approve ASAP',
+      timeText: 'Mon 12/7',
+      unread: true,
+      replied: false,
+      status: 'active',
+      firstSeenAt: now - 3 * 86400000,
+      lastSeenAt: now - 3 * 86400000,
+      triageVersion: 2,
+      priority: 'critical',
+      needsReply: true,
+    };
+    store.rescoreAllActive(config, now);
+    const legacy = store.state.emails['p1::legacy-old'];
+    assert.ok(Number.isFinite(legacy.receivedAt));
+    assert.ok(!store.getSnapshot(config, now).emails.some((e) => e.id === 'p1::legacy-old'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -25,8 +25,6 @@ function defaultLocalConfig() {
     profileColor: randomColor(),
     bridgeUrl: C.DEFAULT_BRIDGE_URL,
     bridgeToken: '',
-    widgetEnabled: true,
-    widgetPosition: 'bottom-right',
     desktopNotifications: true,
   };
 }
@@ -63,7 +61,6 @@ async function saveLocalConfig(patch) {
     bridgeToken: typeof patch.bridgeToken === 'string' ? patch.bridgeToken.trim() : current.bridgeToken,
     profileName: typeof patch.profileName === 'string' ? patch.profileName.trim().slice(0, 40) : current.profileName,
     profileColor: /^#[0-9a-f]{6}$/i.test(patch.profileColor || '') ? patch.profileColor : current.profileColor,
-    widgetPosition: patch.widgetPosition === 'bottom-left' ? 'bottom-left' : 'bottom-right',
   };
   await chrome.storage.local.set({ [C.STORAGE_KEYS.LOCAL_CONFIG]: next });
   return next;
@@ -270,11 +267,21 @@ async function maybeFireDesktopNotifications(dueReminders, localConfig) {
         : isNewArrival
           ? 'New Email'
           : 'Reminder';
+    const receivedPart = String(email.receivedDisplay || email.timeText || '').trim();
+    const whyPart = String(
+      email.urgencyReason ||
+      (Array.isArray(email.reasons) ? email.reasons[0] : '') ||
+      ''
+    ).trim();
+    const msgLines = [email.subject || '(No subject)'];
+    if (receivedPart) msgLines.push(`Received: ${receivedPart}`);
+    if (whyPart) msgLines.push(`Why: ${whyPart}`);
+    if (email.summary) msgLines.push(email.summary);
     chrome.notifications.create(nid, {
       type: 'basic',
       iconUrl: chrome.runtime.getURL('icons/icon128.png'),
       title: `[${prefix}] ${email.profileName || 'Outlook'} · ${email.sender}`,
-      message: `${email.subject}\n${email.summary || ''}`.trim().slice(0, 220),
+      message: msgLines.join('\n').trim().slice(0, 240),
       priority: email.priority === 'critical' ? 2 : 1,
     });
   }

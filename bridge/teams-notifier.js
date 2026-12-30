@@ -1,6 +1,7 @@
 'use strict';
 
 const { getIntervalMinutes } = require('./reminder-engine');
+const { isEmailTooOld } = require('./time-parser');
 
 function isValidWebhookUrl(url) {
   const raw = String(url || '').trim();
@@ -30,6 +31,12 @@ function shouldNotifyTeams(email, config = {}, now = Date.now()) {
   if (email.replied) {
     return { send: false, reason: 'replied' };
   }
+  if (config.ignoreReadEmails !== false && !email.unread && !email.boosted) {
+    return { send: false, reason: 'read' };
+  }
+  if (!email.boosted && isEmailTooOld(email, config.maxEmailAgeHours ?? 24, now)) {
+    return { send: false, reason: 'too_old' };
+  }
   if (email.snoozedUntil && email.snoozedUntil > now) {
     return { send: false, reason: 'snoozed' };
   }
@@ -56,10 +63,11 @@ function shouldNotifyTeams(email, config = {}, now = Date.now()) {
   }
 
   // Prevent flooding Teams with historical emails that existed before Teams alerts were enabled
+  const effectiveReceivedAt = Number.isFinite(email.receivedAt) ? email.receivedAt : (email.firstSeenAt || 0);
   const isHistorical = Boolean(
     !email.isNewArrival &&
     teams.enabledAt &&
-    (email.firstSeenAt || 0) < teams.enabledAt
+    effectiveReceivedAt < teams.enabledAt
   );
   if (isHistorical && !(teams.repeatReminders && email.teamsNotifiedAt)) {
     return { send: false, reason: 'historical' };
@@ -107,9 +115,22 @@ function buildTeamsPayload(email, payloadFormat = 'adaptive_card', options = {})
   const subject = String(email.subject || '(No subject)').trim();
   const summary = String(email.summary || email.preview || '').trim();
   const actionTag = String(email.actionTag || (email.needsReply ? 'Reply requested' : 'FYI')).trim();
+  const receivedDisplay = String(email.receivedDisplay || email.timeText || 'Unknown').trim();
+  const whyUrgent = String(
+    email.urgencyReason ||
+    (Array.isArray(email.reasons) ? email.reasons.filter(Boolean).join(' · ') : '') ||
+    actionTag
+  ).trim();
 
   if (payloadFormat === 'simple_json') {
-    const text = `[${header.label}] ${account} · ${sender}\n${subject}\n${summary}`.trim();
+    const lines = [
+      `[${header.label}] ${account} · ${sender}`,
+      subject,
+      `Received: ${receivedDisplay}`,
+      `Why urgent: ${whyUrgent}`,
+    ];
+    if (summary) lines.push(summary);
+    const text = lines.join('\n').trim();
     return {
       title: `${header.label} — ${account}`,
       account,
@@ -118,6 +139,9 @@ function buildTeamsPayload(email, payloadFormat = 'adaptive_card', options = {})
       subject,
       summary,
       actionTag,
+      receivedAt: Number.isFinite(email.receivedAt) ? email.receivedAt : null,
+      receivedDisplay,
+      urgencyReason: whyUrgent,
       priority: email.priority || 'normal',
       needsReply: Boolean(email.needsReply),
       isReminder: Boolean(options.isReminder),
@@ -129,6 +153,8 @@ function buildTeamsPayload(email, payloadFormat = 'adaptive_card', options = {})
     { title: 'Account', value: account },
     { title: 'From', value: fromLine },
     { title: 'Subject', value: subject },
+    { title: 'Received', value: receivedDisplay },
+    { title: email.priority === 'critical' ? 'Why urgent' : 'Why important', value: whyUrgent },
     { title: 'Action', value: actionTag },
   ];
 

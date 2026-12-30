@@ -310,3 +310,51 @@ test('extracts Outlook category chips and skips nested attachment pills', () => 
   assert.equal(msgs[0].subject, 'Meeting report');
   assert.ok(msgs[0].categories.includes('Promotions'));
 });
+
+test('extracts timeTitle, enforces explicit read over bold fallback, detects replied icons and reading pane userReplied', () => {
+  const doc = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { role: 'listbox' }, [
+      el('div', { role: 'option', 'aria-label': 'You replied Alex Kim Rollout status 11:20 AM Thanks, sent!' }, [
+        el('div', { 'data-convid': 'conv-replied', 'data-is-unread': 'false' }, [
+          el('span', {}, ['Alex Kim']),
+          el('span', {}, ['Rollout status']),
+          el('time', { datetime: '2026-12-30T11:20:00Z' }, ['11:20 AM']),
+          el('span', {}, ['Thanks, sent!']),
+          el('div', { 'data-icon-name': 'ArrowReply' }, []),
+          el('button', { 'aria-label': 'Mark as unread' }, []),
+        ]),
+      ]),
+      el('div', { role: 'option', 'aria-label': 'Nina Patel Budget 2:15 PM Please review' }, [
+        el('div', { 'data-convid': 'conv-title' }, [
+          el('span', {}, ['Nina Patel']),
+          el('span', {}, ['Budget']),
+          el('span', { title: 'Wednesday, December 30, 2026 2:15 PM' }, ['2:15 PM']),
+          el('span', {}, ['Please review']),
+          // Hover "Reply" button MUST NOT mark email as replied
+          el('button', { 'aria-label': 'Reply' }, ['Reply']),
+        ]),
+      ]),
+    ]),
+    el('div', { 'aria-label': 'Reading Pane' }, [
+      el('div', { role: 'heading', 'aria-level': '2' }, ['Rollout status']),
+      el('div', { 'aria-label': 'Message body', role: 'document' }, [
+        'You replied on 12/30/2026 11:20 AM. Thanks for sharing the rollout plan with the team.',
+      ]),
+    ]),
+  ]);
+
+  const msgs = extractMessagesFromDocument(doc);
+  assert.equal(msgs.length, 2);
+  const byId = Object.fromEntries(msgs.map((m) => [m.convId, m]));
+
+  assert.equal(byId['conv-replied'].replied, true);
+  assert.equal(byId['conv-replied'].unread, false);
+  assert.equal(byId['conv-replied'].timeTitle, '2026-12-30T11:20:00Z');
+
+  assert.equal(byId['conv-title'].replied, false, 'hover Reply button must NOT trigger replied=true');
+  assert.equal(byId['conv-title'].timeTitle, 'Wednesday, December 30, 2026 2:15 PM');
+
+  const pane = extractReadingPane(doc);
+  assert.ok(pane);
+  assert.equal(pane.userReplied, true);
+});

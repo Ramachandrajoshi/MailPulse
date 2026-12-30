@@ -80,20 +80,9 @@
 
       <div class="toggles">
         <label class="toggle">
-          <input id="widgetEnabled" type="checkbox" checked />
-          <span>Show floating corner widget</span>
-        </label>
-        <label class="toggle">
           <input id="desktopNotifications" type="checkbox" checked />
           <span>Desktop reminder notifications</span>
         </label>
-        <div class="field inline">
-          <label for="widgetPosition">Corner Position</label>
-          <select id="widgetPosition">
-            <option value="bottom-right">Bottom Right</option>
-            <option value="bottom-left">Bottom Left</option>
-          </select>
-        </div>
       </div>
 
       <div id="profileMsg" class="msg"></div>
@@ -146,6 +135,16 @@
         <input id="filterNoise" type="checkbox" checked />
         <span>Auto-filter Promotions, Teams, Ads &amp; System Notices</span>
       </label>
+
+      <label class="toggle" style="margin-bottom:9px">
+        <input id="ignoreReadEmails" type="checkbox" checked />
+        <span>Ignore already-read emails (only alert on unread)</span>
+      </label>
+
+      <div class="field">
+        <label for="maxEmailAgeHours">Ignore emails older than (hours)</label>
+        <input id="maxEmailAgeHours" type="number" min="1" max="720" value="24" />
+      </div>
 
       <div class="field">
         <label for="vipSenders">VIP Senders (always notify — comma separated)</label>

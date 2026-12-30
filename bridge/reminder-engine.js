@@ -1,5 +1,8 @@
 'use strict';
 
+const { formatReceivedDisplay, isEmailTooOld } = require('./time-parser');
+const { buildUrgencyReason } = require('./summarizer');
+
 const PRIORITY_RANK = {
   critical: 3,
   high: 2,
@@ -23,14 +26,26 @@ function evaluateReminders(emails, config = {}, now = Date.now()) {
   const activeUnread = [];
   const filteredList = [];
 
+  const ignoreReadEmails = config?.ignoreReadEmails !== false;
+  const maxEmailAgeHours = config?.maxEmailAgeHours ?? 24;
+
   for (const email of list) {
     if (!email || email.status === 'done' || email.status === 'dismissed') {
       continue;
     }
 
+    if (email.replied && !email.boosted) {
+      continue;
+    }
+
     const isSnoozed = Boolean(email.snoozedUntil && email.snoozedUntil > now);
-    const waitingMinutes = Math.max(0, Math.floor((now - (email.firstSeenAt || now)) / 60000));
-    const enriched = { ...email, waitingMinutes };
+    const effectiveTs = Number.isFinite(email.receivedAt) ? email.receivedAt : (email.firstSeenAt || now);
+    const waitingMinutes = Math.max(0, Math.floor((now - effectiveTs) / 60000));
+    const receivedDisplay = Number.isFinite(email.receivedAt)
+      ? formatReceivedDisplay(email.receivedAt, email.timeText, now, email.hasExactTime !== false)
+      : (email.receivedDisplay || email.timeText || '');
+    const urgencyReason = email.urgencyReason || buildUrgencyReason(email.reasons || [], email.actionTag, email.priority, email.isNoise, email.noiseReason);
+    const enriched = { ...email, waitingMinutes, receivedDisplay, urgencyReason };
 
     if (isSnoozed) {
       snoozedList.push(enriched);
@@ -40,6 +55,16 @@ function evaluateReminders(emails, config = {}, now = Date.now()) {
     // Filtered noise stays visible only in the Filtered tab unless user pinned/boosted it
     if (email.isNoise && !email.boosted) {
       filteredList.push(enriched);
+      continue;
+    }
+
+    // Ignore emails older than maxEmailAgeHours unless explicitly pinned/boosted
+    if (!email.boosted && isEmailTooOld(email, maxEmailAgeHours, now)) {
+      continue;
+    }
+
+    // Ignore already-read emails by default unless explicitly pinned/boosted
+    if (ignoreReadEmails && !email.unread && !email.boosted) {
       continue;
     }
 

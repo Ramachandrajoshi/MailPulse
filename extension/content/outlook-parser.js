@@ -25,7 +25,7 @@
   ];
 
   const SKIP_TAGS = new Set(['BUTTON', 'SVG', 'PATH', 'STYLE', 'SCRIPT', 'NOSCRIPT', 'INPUT', 'SELECT', 'TEXTAREA']);
-  const TIME_TOKEN_RE = /^(?:just now|\d{1,2}:\d{2}(?:\s?[ap]m)?|(?:mon|tue|wed|thu|fri|sat|sun)(?:day)?(?:\s+\d{1,2}:\d{2}(?:\s?[ap]m)?)?|(?:mon|tue|wed|thu|fri|sat|sun)\s+\d{1,2}\/\d{1,2}|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|\d{4}-\d{2}-\d{2}|yesterday|\d{1,2}\s?(?:m|h|d|min|hr)\s+ago)$/i;
+  const TIME_TOKEN_RE = /^(?:just now|\d{1,2}:\d{2}(?:\s?[ap]m)?|(?:mon|tue|wed|thu|fri|sat|sun)(?:day)?(?:\s+\d{1,2}:\d{2}(?:\s?[ap]m)?)?|(?:mon|tue|wed|thu|fri|sat|sun)(?:day)?\s+\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|\d{1,2}[.-]\d{1,2}[.-]\d{2,4}|\d{4}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2}(?:,?\s+\d{2,4})?|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*(?:\s+\d{2,4})?|yesterday|\d{1,2}\s?(?:m|h|d|min|hr)\s+ago)$/i;
   const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i;
   const ARIA_SKIP_WORDS = /^(?:unread|collapsed|expanded|flagged|has attachments?|replied|forwarded|high importance|important|pinned|external|mentioned|selected)$/i;
   const KNOWN_CATEGORIES = new Set([
@@ -275,19 +275,26 @@
     const hasChild = (sel) => Boolean(queryOne(row, sel));
 
     // Unread detection (ordered from strongest signals to visual bold fallback)
-    let unread = /\bunread\b/.test(sanitizedAria);
-    if (!unread) {
-      const readAttr = getAttr(row, 'data-is-unread').toLowerCase();
-      if (readAttr === 'true' || hasChild('[data-is-unread="true"]')) {
-        unread = true;
-      } else if (hasChild('[aria-label="Unread" i], [title="Unread" i]')) {
-        unread = true;
-      } else if (hasChild('[aria-label="Mark as read" i], [title="Mark as read" i]')) {
-        // If Outlook offers the "Mark as read" action button, the message is currently unread
-        unread = true;
-      } else if (hasBoldHeaderSpan(row)) {
-        unread = true;
-      }
+    const readAttr = getAttr(row, 'data-is-unread').toLowerCase();
+    const hasExplicitUnread = /\bunread\b/.test(sanitizedAria) ||
+      readAttr === 'true' ||
+      hasChild('[data-is-unread="true"]') ||
+      hasChild('[aria-label="Unread" i], [title="Unread" i]') ||
+      hasChild('[aria-label="Mark as read" i], [title="Mark as read" i]');
+
+    const hasExplicitRead = !hasExplicitUnread && (
+      readAttr === 'false' ||
+      hasChild('[data-is-unread="false"]') ||
+      hasChild('[aria-label="Mark as unread" i], [title="Mark as unread" i]')
+    );
+
+    let unread = false;
+    if (hasExplicitUnread) {
+      unread = true;
+    } else if (hasExplicitRead) {
+      unread = false;
+    } else if (hasBoldHeaderSpan(row)) {
+      unread = true;
     }
 
     // Flagged detection (ignore "unflagged" / "not flagged")
@@ -306,9 +313,15 @@
     const hasAttachments = /\bhas attachments?\b|\battachment\b/.test(lowerAria) ||
       hasChild('[aria-label*="attachment" i], [data-icon-name="Attach"]');
 
-    // Replied detection
-    const replied = /\breplied\b/.test(lowerAria) ||
-      hasChild('[aria-label*="You replied" i], [data-icon-name="MailReply"]');
+    // Replied detection (ignore interactive buttons like "Reply" / "Reply all")
+    const repliedLabelHit = queryAll(row, '[aria-label*="replied" i], [title*="replied" i]').some((n) => {
+      if (shouldSkipElement(n)) return false;
+      if (getClosest(n, 'button, [role="button"], [role="checkbox"], [role="menuitem"], [role="toolbar"]')) return false;
+      return true;
+    });
+    const replied = /\b(?:you\s+)?replied\b/i.test(lowerAria) ||
+      hasChild('[aria-label*="You replied" i], [title*="You replied" i], [data-icon-name="MailReply"], [data-icon-name="MailReplyAll"], [data-icon-name="ArrowReply"], [data-icon-name="ArrowReplyAll"]') ||
+      repliedLabelHit;
 
     return {
       unread,
@@ -452,6 +465,32 @@
     return false;
   }
 
+  function extractTimeTitleFromRow(row, timeText) {
+    const cleanTime = cleanText(timeText);
+    const candidates = queryAll(row, 'time, span[title], span[aria-label], div[title]');
+    let fallbackTitle = '';
+
+    for (const node of candidates) {
+      if (shouldSkipElement(node)) continue;
+      if (getClosest(node, 'button, [role="button"], [role="checkbox"], [role="menuitem"], [role="toolbar"]')) continue;
+      const tag = String(node.tagName || '').toUpperCase();
+      const dtAttr = tag === 'TIME' ? cleanText(getAttr(node, 'datetime')) : '';
+      if (dtAttr) return dtAttr;
+
+      const title = cleanText(getAttr(node, 'title') || getAttr(node, 'aria-label'));
+      if (!title || title.length <= cleanTime.length) continue;
+
+      const nodeText = cleanText(node.textContent || '');
+      if (cleanTime && nodeText === cleanTime) {
+        return title;
+      }
+      if (!fallbackTitle && tag === 'TIME') {
+        fallbackTitle = title;
+      }
+    }
+    return fallbackTitle;
+  }
+
   function parseRow(row) {
     const ariaLabel = collectCombinedAriaLabel(row);
     const flags = parseFlagsFromRow(row, ariaLabel);
@@ -501,7 +540,9 @@
     if (!sender && !subject && !preview) return null;
     if (isAttachmentPillRow(sender, subject, preview)) return null;
 
-    const convId = resolveConvId(row, sender, subject, timeText);
+    const cleanTimeText = cleanText(timeText).slice(0, 48);
+    const timeTitle = cleanText(extractTimeTitleFromRow(row, cleanTimeText)).slice(0, 80);
+    const convId = resolveConvId(row, sender, subject, cleanTimeText);
 
     return {
       convId,
@@ -509,7 +550,8 @@
       senderEmail,
       subject: cleanText(subject).slice(0, 240) || '(No subject)',
       preview,
-      timeText: cleanText(timeText).slice(0, 48),
+      timeText: cleanTimeText,
+      timeTitle,
       categories,
       ...flags,
     };
@@ -587,6 +629,12 @@
     const bodyExcerpt = cleanText(rawBody).slice(0, 1500);
     if (!bodyExcerpt || bodyExcerpt.length < 20) return null;
 
+    // Detect if reading pane shows that the user already replied (check rawBody and full pane since block textContent can concatenate without spaces)
+    const paneText = cleanText(String(pane.innerText || pane.textContent || '')).toLowerCase();
+    const userReplied = /\byou replied\s+(?:on|to this message)\b/i.test(bodyExcerpt) ||
+      /you replied\s+(?:on|to this message)\b/i.test(paneText) ||
+      Boolean(queryOne(pane, '[aria-label*="You replied" i], [title*="You replied" i]'));
+
     // Try to determine convId of the currently selected row
     const selectedRow =
       queryOne(doc, '[data-convid][aria-selected="true"]') ||
@@ -597,6 +645,7 @@
       convId,
       subject,
       bodyExcerpt,
+      userReplied,
     };
   }
 

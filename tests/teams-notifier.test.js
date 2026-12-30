@@ -29,7 +29,10 @@ test('builds valid Adaptive Card v1.4 and simple_json payloads', () => {
     summarySource: 'openai',
   };
 
-  const card = buildTeamsPayload(email, 'adaptive_card');
+  const card = buildTeamsPayload(
+    { ...email, receivedDisplay: 'Today, 3:10 PM', urgencyReason: 'Customer RFP waiting on sizing' },
+    'adaptive_card'
+  );
   assert.equal(card.type, 'message');
   assert.equal(card.attachments[0].contentType, 'application/vnd.microsoft.card.adaptive');
   const content = card.attachments[0].content;
@@ -37,12 +40,21 @@ test('builds valid Adaptive Card v1.4 and simple_json payloads', () => {
   assert.equal(content.version, '1.4');
   assert.ok(content.body[0].text.includes('URGENT'));
   assert.ok(content.body[1].facts.some((f) => f.title === 'From' && f.value.includes('priya@clienta.com')));
+  assert.ok(content.body[1].facts.some((f) => f.title === 'Received' && f.value === 'Today, 3:10 PM'));
+  assert.ok(content.body[1].facts.some((f) => f.title === 'Why urgent' && f.value.includes('RFP')));
   assert.ok(content.body[2].text.includes('Azure sizing'));
 
-  const simple = buildTeamsPayload(email, 'simple_json', { isReminder: true });
+  const simple = buildTeamsPayload(
+    { ...email, receivedDisplay: 'Today, 3:10 PM', urgencyReason: 'Customer RFP waiting on sizing' },
+    'simple_json',
+    { isReminder: true }
+  );
   assert.equal(simple.isReminder, true);
   assert.ok(simple.title.includes('REMINDER'));
   assert.equal(simple.actionTag, 'Customer query');
+  assert.equal(simple.receivedDisplay, 'Today, 3:10 PM');
+  assert.ok(simple.text.includes('Received: Today, 3:10 PM'));
+  assert.ok(simple.text.includes('Why urgent: Customer RFP waiting on sizing'));
   assert.ok(simple.text.includes('RFP architecture review'));
 });
 
@@ -64,11 +76,13 @@ test('shouldNotifyTeams respects priority, noise, pendingLlmTriage, enabledAt, d
     status: 'active',
     isNoise: false,
     pendingLlmTriage: false,
+    unread: true,
     replied: false,
     priority: 'high',
     needsReply: true,
     isNewArrival: true,
     firstSeenAt: t0 + 1000,
+    receivedAt: t0 + 1000,
     threadFingerprint: 'fp1',
     teamsNotifiedAt: null,
     teamsNotifiedFingerprint: '',
@@ -77,15 +91,17 @@ test('shouldNotifyTeams respects priority, noise, pendingLlmTriage, enabledAt, d
   // Eligible new email -> send once
   assert.deepEqual(shouldNotifyTeams(newWork, baseCfg, t0 + 2000), { send: true, isReminder: false });
 
-  // Noise, pendingLlmTriage, replied, snoozed -> skip
+  // Noise, pendingLlmTriage, replied, read, too old, snoozed -> skip
   assert.equal(shouldNotifyTeams({ ...newWork, isNoise: true }, baseCfg, t0 + 2000).send, false);
   assert.equal(shouldNotifyTeams({ ...newWork, pendingLlmTriage: true }, baseCfg, t0 + 2000).send, false);
   assert.equal(shouldNotifyTeams({ ...newWork, replied: true }, baseCfg, t0 + 2000).send, false);
+  assert.deepEqual(shouldNotifyTeams({ ...newWork, unread: false }, baseCfg, t0 + 2000), { send: false, reason: 'read' });
+  assert.deepEqual(shouldNotifyTeams({ ...newWork, receivedAt: t0 - 30 * 3600000 }, baseCfg, t0 + 2000), { send: false, reason: 'too_old' });
   assert.equal(shouldNotifyTeams({ ...newWork, snoozedUntil: t0 + 60000 }, baseCfg, t0 + 2000).send, false);
 
-  // Historical pre-enable email -> skip so Teams isn't flooded on enable
+  // Historical pre-enable email (even if firstSeenAt is now, receivedAt is before enabledAt) -> skip
   assert.equal(
-    shouldNotifyTeams({ ...newWork, isNewArrival: false, firstSeenAt: t0 - 60000 }, baseCfg, t0 + 2000).send,
+    shouldNotifyTeams({ ...newWork, isNewArrival: false, firstSeenAt: t0 + 1000, receivedAt: t0 - 60000 }, baseCfg, t0 + 2000).send,
     false
   );
 

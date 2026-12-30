@@ -140,6 +140,28 @@ def clamp_window_rect(
     return x, y, (x + width, y + height)
 
 
+def format_received_time(email: dict[str, Any]) -> str:
+    return str(email.get("receivedDisplay") or email.get("timeText") or "").strip()
+
+
+def format_card_time(email: dict[str, Any], mode: str) -> str:
+    if mode == "snoozed" and email.get("snoozedUntil"):
+        return format_snooze_remaining(email.get("snoozedUntil"))
+    wait = format_wait(email.get("waitingMinutes"))
+    recv = format_received_time(email)
+    return f"{recv} · {wait}" if recv else wait
+
+
+def format_urgency_reason(email: dict[str, Any]) -> str:
+    direct = str(email.get("urgencyReason") or "").strip()
+    if direct:
+        return direct
+    reasons = email.get("reasons")
+    if isinstance(reasons, list):
+        return " · ".join(str(r).strip() for r in reasons if str(r).strip())[:160]
+    return ""
+
+
 def filter_emails(emails: list[dict[str, Any]], profile_filter: str | None) -> list[dict[str, Any]]:
     if not profile_filter:
         return list(emails)
@@ -1001,6 +1023,17 @@ class MailPulseDesktopWidget:
             anchor="w",
         ).pack(fill="x", pady=(6, 0))
 
+        recv = format_received_time(email)
+        if recv:
+            tk.Label(
+                inner,
+                text=f"Received: {recv}",
+                bg=BG_BASE,
+                fg=FG_MUTED,
+                font=("Segoe UI", 7),
+                anchor="w",
+            ).pack(fill="x", pady=(1, 0))
+
         tk.Label(
             inner,
             text=str(email.get("subject") or "(No subject)"),
@@ -1020,6 +1053,21 @@ class MailPulseDesktopWidget:
                 bg=BG_BASE,
                 fg=FG_SECONDARY,
                 font=("Segoe UI", 8),
+                wraplength=TOAST_WIDTH - 32,
+                justify="left",
+                anchor="w",
+            ).pack(fill="x", pady=(0, 3))
+
+        why_text = format_urgency_reason(email)
+        if why_text:
+            why_fg = "#fca5a5" if prio == "critical" else ("#fcd34d" if prio == "high" else FG_SECONDARY)
+            why_prefix = "Why urgent: " if prio == "critical" else "Why: "
+            tk.Label(
+                inner,
+                text=f"{why_prefix}{why_text}",
+                bg=BG_BASE,
+                fg=why_fg,
+                font=("Segoe UI", 7, "bold"),
                 wraplength=TOAST_WIDTH - 32,
                 justify="left",
                 anchor="w",
@@ -1590,11 +1638,7 @@ class MailPulseDesktopWidget:
         item_entries: list[tuple[dict[str, Any], tuple[Any, ...], str]] = []
         for email in items:
             eid = str(email.get("id") or "")
-            right_txt = (
-                format_snooze_remaining(email.get("snoozedUntil"))
-                if mode == "snoozed" and email.get("snoozedUntil")
-                else format_wait(email.get("waitingMinutes"))
-            )
+            right_txt = format_card_time(email, mode)
             struct_key = (
                 eid,
                 str(email.get("priority") or "normal"),
@@ -1604,6 +1648,7 @@ class MailPulseDesktopWidget:
                 str(email.get("sender") or "Unknown sender"),
                 str(email.get("subject") or "(No subject)"),
                 str(email.get("summary") or "").strip(),
+                format_urgency_reason(email),
                 str(email.get("actionTag") or "").strip(),
                 str(email.get("noiseReason") or "").strip(),
                 str(email.get("summarySource") or "local"),
@@ -1893,11 +1938,7 @@ class MailPulseDesktopWidget:
         tk.Label(top, text=prio_label, bg=BG_CARD, fg=stripe_col, font=("Segoe UI", 7, "bold")).pack(side="left", padx=(6, 0))
 
         if right_txt is None:
-            right_txt = (
-                format_snooze_remaining(email.get("snoozedUntil"))
-                if mode == "snoozed" and email.get("snoozedUntil")
-                else format_wait(email.get("waitingMinutes"))
-            )
+            right_txt = format_card_time(email, mode)
         time_lbl = tk.Label(top, text=right_txt, bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 7))
         time_lbl.pack(side="right")
 
@@ -1930,6 +1971,21 @@ class MailPulseDesktopWidget:
                 bg=BG_CARD,
                 fg=FG_SECONDARY,
                 font=("Segoe UI", 8),
+                wraplength=DRAWER_WIDTH - 86,
+                justify="left",
+                anchor="w",
+            ).pack(fill="x", pady=(0, 3))
+
+        why_text = format_urgency_reason(email)
+        if mode != "filtered" and why_text:
+            why_fg = "#fca5a5" if prio == "critical" else ("#fcd34d" if prio == "high" else FG_SECONDARY)
+            why_prefix = "Why urgent: " if prio == "critical" else "Why: "
+            tk.Label(
+                body,
+                text=f"{why_prefix}{why_text}",
+                bg=BG_CARD,
+                fg=why_fg,
+                font=("Segoe UI", 7, "bold"),
                 wraplength=DRAWER_WIDTH - 86,
                 justify="left",
                 anchor="w",

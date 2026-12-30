@@ -61,7 +61,7 @@ test('demotes already-replied email so it no longer needs reply', () => {
   assert.equal(result.actionTag, 'Replied');
 });
 
-test('flagged email always triggers needsReply', () => {
+test('flagged email triggers needsReply when unread or when ignoreReadEmails is disabled', () => {
   const email = {
     sender: 'Billing System',
     senderEmail: 'noreply@billing.example.com',
@@ -70,8 +70,9 @@ test('flagged email always triggers needsReply', () => {
     unread: false,
     flagged: true,
   };
-  const result = analyzeEmailLocal(email, {});
-  assert.equal(result.needsReply, true);
+  assert.equal(analyzeEmailLocal(email, {}).needsReply, false, 'read flagged email ignored when ignoreReadEmails=true (default)');
+  assert.equal(analyzeEmailLocal({ ...email, unread: true }, {}).needsReply, true);
+  assert.equal(analyzeEmailLocal(email, { ignoreReadEmails: false }).needsReply, true);
 });
 
 test('summarizeWithLlm supports Ollama, Gemini, and OpenAI mocks', async () => {
@@ -288,4 +289,60 @@ test('LLM shouldIgnore marks PR/newsletter noise, and work_action boosts custome
   assert.equal(workRes.isNoise, false);
   assert.equal(workRes.needsReply, true);
   assert.equal(workRes.priority, 'critical');
+  assert.ok(workRes.urgencyReason.includes('Presales customer opportunity'));
+});
+
+test('respects ignoreReadEmails default and opt-out, includes Received in LLM prompt, and keeps 140-char reason', async () => {
+  const readAsk = {
+    sender: 'Client VP',
+    senderEmail: 'vp@client.com',
+    subject: 'Can you confirm the rollout?',
+    preview: 'Could you please confirm before EOD?',
+    unread: false,
+    flagged: false,
+    replied: false,
+    receivedDisplay: 'Yesterday, 4:00 PM',
+  };
+
+  // Default: ignoreReadEmails=true -> needsReply is false
+  const localIgnored = analyzeEmailLocal(readAsk, {});
+  assert.equal(localIgnored.needsReply, false);
+  assert.ok(localIgnored.urgencyReason.length > 0);
+
+  // Explicit opt-out: ignoreReadEmails=false -> needsReply is true
+  const localIncluded = analyzeEmailLocal(readAsk, { ignoreReadEmails: false });
+  assert.equal(localIncluded.needsReply, true);
+
+  const longReason = 'Customer VP requesting rollout sign-off before EOD because production cutover depends on your confirmation tonight.';
+  let capturedPrompt = '';
+  const llmRes = await summarizeWithLlm(
+    { ...readAsk, unread: true },
+    analyzeEmailLocal({ ...readAsk, unread: true }, {}),
+    { summarizer: { provider: 'openai', baseUrl: 'http://127.0.0.1:9999/v1', model: 'qwen3', apiKey: 'test', minScoreForLlm: 10 } },
+    async (_url, opts) => {
+      capturedPrompt = JSON.parse(opts.body).messages[1].content;
+      return {
+        ok: true,
+        async json() {
+          return {
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  summary: 'VP asks for rollout confirmation before EOD.',
+                  actionTag: 'Approval needed',
+                  needsReply: true,
+                  importanceScore: 85,
+                  shouldIgnore: false,
+                  category: 'work_action',
+                  reason: longReason,
+                }),
+              },
+            }],
+          };
+        },
+      };
+    }
+  );
+  assert.ok(capturedPrompt.includes('Received: Yesterday, 4:00 PM'));
+  assert.ok(llmRes.urgencyReason.length > 60 && llmRes.urgencyReason.includes('production cutover'));
 });

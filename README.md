@@ -1,6 +1,6 @@
 # MailPulse — Multi-Profile Outlook Email Assistant for Edge
 
-MailPulse continuously monitors your already-logged-in **Outlook Web** tabs across multiple **Microsoft Edge browser profiles** (`outlook.office.com`, `outlook.office365.com`, `outlook.cloud.microsoft`, `outlook.live.com`), summarizes important messages, and keeps reminding you of emails waiting for your reply in a small floating corner widget.
+MailPulse continuously monitors your already-logged-in **Outlook Web** tabs across multiple **Microsoft Edge browser profiles** (`outlook.office.com`, `outlook.office365.com`, `outlook.cloud.microsoft`, `outlook.live.com`), summarizes important messages, and keeps reminding you of emails waiting for your reply in a single always-on-top **Windows desktop corner widget**.
 
 **Zero customer permissions required:** No Microsoft Graph API, no Azure/Entra app registrations, no OAuth consent, and no tracking. Everything runs locally on `127.0.0.1`.
 
@@ -10,8 +10,8 @@ MailPulse continuously monitors your already-logged-in **Outlook Web** tabs acro
 
 ```
 Edge Profile A (Client A)  ──┐
-Edge Profile B (Client B)  ──┼──► Local Bridge (127.0.0.1:47821) ──► Unified Corner Widget
-Edge Profile C (Personal)  ──┘     • Summarizer (Local / Ollama /      in every Edge window
+Edge Profile B (Client B)  ──┼──► Local Bridge (127.0.0.1:47821) ──► Single Windows Desktop Widget
+Edge Profile C (Personal)  ──┘     • Summarizer (Local / Ollama /      (always-on-top across all apps)
                                      Gemini / OpenAI)
                                    • Priority & VIP scoring
                                    • Reminder cadence & snooze state
@@ -80,13 +80,13 @@ Edge can put background Outlook tabs to sleep, pausing live DOM scanning. To kee
    - `outlook.cloud.microsoft`
    - `outlook.live.com`
 
-If a profile stops sending heartbeats for >90 seconds, MailPulse shows a `sleeping?` indicator on its profile chip in the corner widget.
+If a profile stops sending heartbeats for >90 seconds, MailPulse shows a `sleeping?` indicator on its profile chip in the desktop widget.
 
 ---
 
 ## Features
 
-- **Floating Corner Widget (Shadow DOM & Native Desktop)**: Both an in-browser Edge widget and an always-on-top **Windows Desktop Corner Widget** (`desktop/widget.py`) collapse to a compact pill (`3 to reply` / `All clear`) with drag support. If you prefer seeing reminders *only* on your desktop and not inside Edge tabs, uncheck **Show floating corner widget** in the MailPulse Edge popup.
+- **Single Windows Desktop Corner Widget (`desktop/widget.py`)**: Always-on-top native widget that floats above all Windows apps (without injecting duplicate widgets into browser tabs) and collapses to a compact pill (`3 to reply` / `All clear`) with drag support.
 - **Urgent Reminder Toasts & Desktop Notifications**: Auto-pops above the pill for urgent/high-priority emails that need a reply and repeats on your configured reminder cadence (`15 min` urgent / `30 min` high by default).
 - **1-Click Actions**:
   - **Open**: Focuses the Outlook tab & email (even if it lives in a *different* Edge profile!).
@@ -109,7 +109,7 @@ If a profile stops sending heartbeats for >90 seconds, MailPulse shows a `sleepi
 - Bridge binds strictly to **`127.0.0.1`** (never accessible from your LAN or the internet).
 - Requests with a web `Origin` header (e.g., `https://...`) are rejected with `403`.
 - All data endpoints require the shared `X-MailPulse-Token` header.
-- `extension/content/corner-widget.js` and `outlook-watcher.js` never contact `127.0.0.1` directly — all localhost requests are routed through the extension's MV3 background service worker.
+- `extension/content/outlook-watcher.js` never contacts `127.0.0.1` directly — all localhost requests are routed through the extension's MV3 background service worker.
 - `bridge/data/` is gitignored and holds only your local config and active email metadata.
 
 ---

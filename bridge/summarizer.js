@@ -1,6 +1,6 @@
 'use strict';
 
-const TRIAGE_VERSION = 2;
+const TRIAGE_VERSION = 3;
 
 const BUILTIN_URGENT_KEYWORDS = [
   'urgent',
@@ -322,6 +322,38 @@ function matchesKeyword(lowerText, kw) {
   return re.test(lowerText);
 }
 
+function buildUrgencyReason(reasons, actionTag, priority, isNoise = false, noiseReason = '') {
+  if (isNoise) {
+    return truncateText(noiseReason || 'Filtered noise', 160);
+  }
+  const rawList = Array.isArray(reasons) ? reasons : [];
+  const informative = rawList
+    .map((r) => cleanWhitespace(r))
+    .filter(Boolean)
+    .filter((r) => {
+      const lower = r.toLowerCase();
+      return lower !== 'unread' && lower !== 'already replied';
+    });
+
+  const seen = new Set();
+  const deduped = [];
+  for (const r of informative) {
+    const key = r.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(r);
+    }
+  }
+
+  if (deduped.length > 0) {
+    return truncateText(deduped.slice(0, 3).join(' · '), 160);
+  }
+  if (actionTag && actionTag !== 'FYI' && actionTag !== 'Replied') {
+    return truncateText(actionTag, 160);
+  }
+  return 'Unread work email';
+}
+
 function analyzeEmailLocal(email, config = {}) {
   const sender = cleanWhitespace(email.sender);
   const senderEmail = cleanWhitespace(email.senderEmail).toLowerCase();
@@ -334,6 +366,7 @@ function analyzeEmailLocal(email, config = {}) {
   const highImportance = Boolean(email.highImportance);
   const mentioned = Boolean(email.mentioned);
   const replied = Boolean(email.replied);
+  const ignoreReadEmails = config.ignoreReadEmails !== false;
 
   const lowerSender = `${sender} ${senderEmail}`.toLowerCase();
   const combinedText = `${subject} ${preview} ${bodyExcerpt}`.toLowerCase();
@@ -352,6 +385,7 @@ function analyzeEmailLocal(email, config = {}) {
       priority: 'low',
       needsReply: false,
       reasons: [noise.reason],
+      urgencyReason: noise.reason,
       source: 'local',
       hasAsk: false,
       isAutomated: true,
@@ -434,7 +468,11 @@ function analyzeEmailLocal(email, config = {}) {
   else if (score >= 50) priority = 'high';
   else if (score >= 25) priority = 'normal';
 
-  const needsReply = flagged || (!replied && !isAutomated && (hasAsk || highImportance || mentioned || score >= 55));
+  const needsReply = replied
+    ? false
+    : (!unread && ignoreReadEmails && !email.boosted)
+      ? false
+      : (flagged || (!isAutomated && (hasAsk || highImportance || mentioned || score >= 55)));
 
   let actionTag = 'FYI';
   if (replied) {
@@ -453,6 +491,10 @@ function analyzeEmailLocal(email, config = {}) {
     actionTag = 'Review & reply';
   }
 
+  const urgencyReason = replied
+    ? 'Already replied'
+    : buildUrgencyReason(reasons, actionTag, priority, false, '');
+
   const summary = buildExtractiveSummary(subject, bodyExcerpt, preview, allKeywords);
 
   return {
@@ -462,6 +504,7 @@ function analyzeEmailLocal(email, config = {}) {
     priority,
     needsReply,
     reasons,
+    urgencyReason,
     source: 'local',
     hasAsk,
     isAutomated,
@@ -511,10 +554,11 @@ function buildLlmPrompt(email, localResult, config = {}) {
     '- "importanceScore": integer 0 to 100.',
     '- "shouldIgnore": boolean.',
     '- "category": "work_action" | "work_fyi" | "noise".',
-    '- "reason": short phrase explaining priority or why ignored.',
+    '- "reason": concise explanation of WHY this email is urgent/important or why it can be ignored (max 140 chars).',
     '',
     `From: ${email.sender || 'Unknown'} ${email.senderEmail ? `<${email.senderEmail}>` : ''}`,
     `Subject: ${email.subject || '(no subject)'}`,
+    `Received: ${email.receivedDisplay || email.timeText || 'unknown'}`,
     `Outlook categories: ${cats}`,
     `Flags: unread=${Boolean(email.unread)}, flagged=${Boolean(email.flagged)}, highImportance=${Boolean(email.highImportance)}, mentioned=${Boolean(email.mentioned)}, replied=${Boolean(email.replied)}`,
     `Heuristic baseline score: ${localResult.importanceScore}`,
@@ -543,7 +587,7 @@ function mergeLlmOutput(parsed, localResult, provider, email = {}, config = {}) 
     ? Math.max(0, Math.min(100, Math.round(Number(parsed.importanceScore))))
     : localResult.importanceScore;
   const reason = typeof parsed.reason === 'string' && parsed.reason.trim()
-    ? truncateText(parsed.reason, 60)
+    ? truncateText(parsed.reason, 140)
     : null;
 
   const lowerSender = `${email.sender || ''} ${email.senderEmail || ''}`.toLowerCase();
@@ -565,9 +609,20 @@ function mergeLlmOutput(parsed, localResult, provider, email = {}, config = {}) 
     score = Math.max(score, 55);
   }
 
+  const ignoreReadEmails = config.ignoreReadEmails !== false;
+  if (email.replied || (!email.unread && ignoreReadEmails && !email.boosted)) {
+    needsReply = false;
+    if (email.replied) actionTag = 'Replied';
+  }
+
   const reasons = reason
     ? [reason, ...localResult.reasons.filter((r) => r !== reason)].slice(0, 5)
     : localResult.reasons;
+
+  const nextPriority = priorityFromScore(score);
+  const urgencyReason = email.replied
+    ? 'Already replied'
+    : buildUrgencyReason(reasons, actionTag, nextPriority, isNoise, noiseReason);
 
   return {
     ...localResult,
@@ -575,8 +630,9 @@ function mergeLlmOutput(parsed, localResult, provider, email = {}, config = {}) 
     actionTag,
     needsReply,
     importanceScore: score,
-    priority: priorityFromScore(score),
+    priority: nextPriority,
     reasons,
+    urgencyReason,
     source: provider,
     isNoise,
     noiseReason,
@@ -697,6 +753,7 @@ module.exports = {
   TRIAGE_VERSION,
   BUILTIN_URGENT_KEYWORDS,
   detectNoise,
+  buildUrgencyReason,
   analyzeEmailLocal,
   summarizeWithLlm,
   stripSubjectPrefixes,
