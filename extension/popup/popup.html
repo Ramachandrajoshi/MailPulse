@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MailPulse</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand">
+      <div class="logo">M</div>
+      <div>
+        <div class="title">MailPulse</div>
+        <div class="subtitle">Multi-Profile Outlook Assistant</div>
+      </div>
+    </div>
+    <div id="connBadge" class="badge offline">Offline</div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="profile">Status &amp; Profile</button>
+    <button class="tab" data-tab="ai">AI &amp; Priority</button>
+    <button class="tab" data-tab="guide">Setup Guide</button>
+  </nav>
+
+  <main class="content">
+    <!-- Tab 1: Status & Profile -->
+    <section id="tab-profile" class="panel active">
+      <div class="status-box" id="outlookStatusBox">
+        <div class="status-row">
+          <span class="label">Outlook tab in this profile</span>
+          <span id="outlookTabStatus" class="value">—</span>
+        </div>
+        <div class="status-row">
+          <span class="label">Detected account</span>
+          <span id="outlookAccount" class="value">Not scanned yet</span>
+        </div>
+        <div class="status-row">
+          <span class="label">Watching folder</span>
+          <span id="outlookFolder" class="value">—</span>
+        </div>
+        <div class="status-row">
+          <span class="label">Pending reminders (all profiles)</span>
+          <span id="pendingCounts" class="value">0</span>
+        </div>
+        <div class="btn-row" style="margin-top:6px">
+          <button id="scanNowBtn" class="btn secondary" type="button">Scan Outlook Now</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="profileName">Profile Name (shown on cards)</label>
+        <input id="profileName" type="text" placeholder="e.g. Client A, Work, Personal" maxlength="40" />
+      </div>
+
+      <div class="field">
+        <label>Profile Color</label>
+        <div id="colorSwatches" class="swatches"></div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="field">
+        <label for="bridgeUrl">Local Bridge URL</label>
+        <input id="bridgeUrl" type="text" placeholder="http://127.0.0.1:47821" />
+      </div>
+
+      <div class="field">
+        <label for="bridgeToken">Pairing Token (from start-bridge.bat)</label>
+        <input id="bridgeToken" type="password" placeholder="Paste token shown in bridge window" autocomplete="off" />
+      </div>
+
+      <div class="btn-row">
+        <button id="testConnBtn" class="btn secondary" type="button">Test Connection</button>
+        <button id="saveProfileBtn" class="btn primary" type="button">Save Profile</button>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="toggles">
+        <label class="toggle">
+          <input id="widgetEnabled" type="checkbox" checked />
+          <span>Show floating corner widget</span>
+        </label>
+        <label class="toggle">
+          <input id="desktopNotifications" type="checkbox" checked />
+          <span>Desktop reminder notifications</span>
+        </label>
+        <div class="field inline">
+          <label for="widgetPosition">Corner Position</label>
+          <select id="widgetPosition">
+            <option value="bottom-right">Bottom Right</option>
+            <option value="bottom-left">Bottom Left</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="profileMsg" class="msg"></div>
+    </section>
+
+    <!-- Tab 2: AI & Priority -->
+    <section id="tab-ai" class="panel">
+      <p class="hint">These settings are stored in your local bridge and apply across <strong>all</strong> connected Edge profiles.</p>
+
+      <div class="field">
+        <label for="llmProvider">Summarizer Engine</label>
+        <select id="llmProvider">
+          <option value="local">Local Heuristic (Fast, 100% Offline)</option>
+          <option value="ollama">Ollama (Local LLM on this PC)</option>
+          <option value="gemini">Google Gemini API</option>
+          <option value="openai">OpenAI / Compatible API</option>
+        </select>
+      </div>
+
+      <div id="llmFields" class="llm-fields">
+        <div class="field" id="baseUrlField">
+          <label for="llmBaseUrl">Endpoint Base URL</label>
+          <input id="llmBaseUrl" type="text" placeholder="http://127.0.0.1:11434" />
+        </div>
+
+        <div class="field">
+          <label for="llmModel">Model Name</label>
+          <input id="llmModel" type="text" placeholder="llama3.2" />
+        </div>
+
+        <div class="field" id="apiKeyField">
+          <label for="llmApiKey">API Key <span id="apiKeyStatus" class="muted"></span></label>
+          <input id="llmApiKey" type="password" placeholder="Leave blank to keep existing key" autocomplete="off" />
+        </div>
+
+        <div class="field">
+          <label for="minScoreForLlm">Min heuristic score for AI (0–100)</label>
+          <input id="minScoreForLlm" type="number" min="0" max="100" value="30" />
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="field">
+        <label for="userRoleContext">Your Role &amp; Focus (guides AI triage)</label>
+        <textarea id="userRoleContext" rows="3" placeholder="e.g. Solution Architect — prioritize real customers, RFP/project queries, and official requests."></textarea>
+      </div>
+
+      <label class="toggle" style="margin-bottom:9px">
+        <input id="filterNoise" type="checkbox" checked />
+        <span>Auto-filter Promotions, Teams, Ads &amp; System Notices</span>
+      </label>
+
+      <div class="field">
+        <label for="vipSenders">VIP Senders (always notify — comma separated)</label>
+        <textarea id="vipSenders" rows="2" placeholder="ceo@client.com, @vipdomain.com, Alex"></textarea>
+      </div>
+
+      <div class="field">
+        <label for="ignoredSenders">Muted / Ignored Senders (comma separated)</label>
+        <textarea id="ignoredSenders" rows="2" placeholder="newsletter@example.com, promo.domain.com"></textarea>
+      </div>
+
+      <div class="field">
+        <label for="urgentKeywords">Extra Urgent Keywords (comma separated)</label>
+        <textarea id="urgentKeywords" rows="2" placeholder="invoice, contract, production, go-live"></textarea>
+      </div>
+
+      <div class="two-col">
+        <div class="field">
+          <label for="critInterval">Urgent remind (min)</label>
+          <input id="critInterval" type="number" min="1" max="1440" value="15" />
+        </div>
+        <div class="field">
+          <label for="highInterval">High remind (min)</label>
+          <input id="highInterval" type="number" min="1" max="1440" value="30" />
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <label class="toggle" style="margin-bottom:8px">
+        <input id="teamsEnabled" type="checkbox" />
+        <span><strong>Send important alerts to Microsoft Teams chat</strong></span>
+      </label>
+
+      <div class="field">
+        <label for="teamsWebhookUrl">Teams Workflow Webhook URL <span id="teamsUrlStatus" class="muted"></span></label>
+        <input id="teamsWebhookUrl" type="password" placeholder="Leave blank to keep saved URL" autocomplete="off" />
+      </div>
+
+      <div class="two-col">
+        <div class="field">
+          <label for="teamsMinPriority">Send to Teams for</label>
+          <select id="teamsMinPriority">
+            <option value="needs_reply">Needs Reply (Urgent &amp; High)</option>
+            <option value="critical">Urgent / Critical only</option>
+            <option value="all_work">All work emails</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="teamsPayloadFormat">Payload format</label>
+          <select id="teamsPayloadFormat">
+            <option value="adaptive_card">Adaptive Card</option>
+            <option value="simple_json">Simple JSON</option>
+          </select>
+        </div>
+      </div>
+
+      <label class="toggle" style="margin-bottom:8px">
+        <input id="teamsRepeatReminders" type="checkbox" />
+        <span>Repeat in Teams on reminder cadence</span>
+      </label>
+
+      <div class="divider"></div>
+
+      <label class="toggle" style="margin-bottom:8px">
+        <input id="goalsEnabled" type="checkbox" checked />
+        <span><strong>Enable daily goal check-ins &amp; EOD recap</strong></span>
+      </label>
+
+      <div class="two-col">
+        <div class="field">
+          <label for="goalsInterval">Check-in every (min)</label>
+          <input id="goalsInterval" type="number" min="15" max="720" value="120" />
+        </div>
+        <div class="field">
+          <label for="goalsEodTime">EOD recap (HH:MM)</label>
+          <input id="goalsEodTime" type="text" placeholder="17:30" value="17:30" />
+        </div>
+      </div>
+
+      <label class="toggle" style="margin-bottom:8px">
+        <input id="goalsSendToTeams" type="checkbox" checked />
+        <span>Send goal check-ins &amp; EOD recap to Teams</span>
+      </label>
+
+      <div class="btn-row">
+        <button id="testLlmBtn" class="btn secondary" type="button">Test AI</button>
+        <button id="testTeamsBtn" class="btn secondary" type="button">Test Teams</button>
+        <button id="saveAiBtn" class="btn primary" type="button">Save</button>
+      </div>
+
+      <div id="aiMsg" class="msg"></div>
+    </section>
+
+    <!-- Tab 3: Setup Guide -->
+    <section id="tab-guide" class="panel">
+      <ol class="guide">
+        <li>
+          <strong>Start the local bridge</strong><br />
+          Double-click <code>start-bridge.bat</code> (or run <code>npm start</code>) in your MailPulse folder. Copy the printed <strong>Pairing Token</strong>.
+        </li>
+        <li>
+          <strong>Load in each Edge profile</strong><br />
+          Open <code>edge://extensions</code> → enable <strong>Developer mode</strong> → click <strong>Load unpacked</strong> → select the <code>extension</code> folder inside your MailPulse directory.
+        </li>
+        <li>
+          <strong>Connect &amp; color-code each profile</strong><br />
+          In each Edge profile, click MailPulse → <em>Status &amp; Profile</em> → paste the Pairing Token → give it a short name &amp; color (e.g., <em>Client A</em>, <em>Client B</em>, <em>Personal</em>).
+        </li>
+        <li>
+          <strong>Prevent Edge from sleeping Outlook tabs</strong><br />
+          Go to <code>edge://settings/system</code> → <em>Never put these sites to sleep</em> → add:<br />
+          <code>outlook.office.com</code><br />
+          <code>outlook.cloud.microsoft</code><br />
+          <code>outlook.live.com</code>
+        </li>
+        <li>
+          <strong>Keep each Inbox pinned</strong><br />
+          MailPulse only ingests your Inbox (skipping Sent, Junk, and Deleted automatically). Open a message to give MailPulse its full body for richer summaries.
+        </li>
+      </ol>
+      <div class="privacy-note">
+        <strong>100% private:</strong> No customer tenant permissions, no OAuth apps, no Graph API, and no tracking. Your data stays on <code>127.0.0.1</code> unless you explicitly enable Gemini or OpenAI in the AI tab.
+      </div>
+    </section>
+  </main>
+
+  <script src="../shared/constants.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

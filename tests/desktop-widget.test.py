@@ -1,0 +1,419 @@
+"""Unit tests for desktop/widget.py helpers and BridgeClient."""
+
+from __future__ import annotations
+
+import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import threading
+import tkinter as tk
+import unittest
+from unittest import mock
+import urllib.parse
+
+ROOT = Path(__file__).resolve().parent.parent
+WIDGET_PATH = ROOT / "desktop" / "widget.py"
+
+spec = importlib.util.spec_from_file_location("mailpulse_widget", WIDGET_PATH)
+assert spec is not None and spec.loader is not None
+widget = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(widget)
+
+
+class DesktopWidgetHelpersTest(unittest.TestCase):
+    def test_format_wait(self) -> None:
+        self.assertEqual(widget.format_wait(0), "now")
+        self.assertEqual(widget.format_wait(-5), "now")
+        self.assertEqual(widget.format_wait(12), "12m")
+        self.assertEqual(widget.format_wait(59), "59m")
+        self.assertEqual(widget.format_wait(60), "1h")
+        self.assertEqual(widget.format_wait(150), "2h")
+        self.assertEqual(widget.format_wait(60 * 24 * 2), "2d")
+
+    def test_format_snooze_remaining(self) -> None:
+        now_ms = 1_700_000_000_000.0
+        self.assertEqual(widget.format_snooze_remaining(now_ms + 15 * 60_000, now_ms=now_ms), "in 15m")
+        later = now_ms + 180 * 60_000
+        formatted = widget.format_snooze_remaining(later, now_ms=now_ms)
+        self.assertTrue("AM" in formatted or "PM" in formatted)
+
+    def test_tomorrow_morning_ms(self) -> None:
+        base = datetime.datetime(2026, 12, 29, 18, 30, 0)
+        ms = widget.tomorrow_morning_ms(base)
+        dt = datetime.datetime.fromtimestamp(ms / 1000.0)
+        self.assertEqual((dt.year, dt.month, dt.day, dt.hour, dt.minute), (2026, 12, 30, 9, 0))
+
+    def test_filter_emails(self) -> None:
+        emails = [
+            {"id": "1", "profileId": "p1"},
+            {"id": "2", "profileId": "p2"},
+            {"id": "3", "profileId": "p1"},
+        ]
+        self.assertEqual(len(widget.filter_emails(emails, None)), 3)
+        self.assertEqual([e["id"] for e in widget.filter_emails(emails, "p1")], ["1", "3"])
+        self.assertEqual(widget.filter_emails(emails, "missing"), [])
+
+    def test_load_bridge_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            self.assertIsNone(widget.load_bridge_config(cfg_path))
+
+            cfg_path.write_text("{not-json", encoding="utf-8")
+            self.assertIsNone(widget.load_bridge_config(cfg_path))
+
+            cfg_path.write_text(json.dumps({"host": "127.0.0.1", "port": 47821, "token": "abc123token"}), encoding="utf-8")
+            loaded = widget.load_bridge_config(cfg_path)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["baseUrl"], "http://127.0.0.1:47821")
+            self.assertEqual(loaded["token"], "abc123token")
+
+
+class BridgeClientTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.expected_token = "secret-token-xyz"
+        self.received: list[dict] = []
+        test_case = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args) -> None:
+                return
+
+            def _send(self, code: int, obj: dict) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                tok = self.headers.get("X-MailPulse-Token")
+                if tok != test_case.expected_token:
+                    self._send(401, {"ok": False, "error": "Unauthorized"})
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                since = int(qs.get("sinceVersion", ["-1"])[0])
+                if parsed.path == "/api/state":
+                    if since == 5:
+                        self._send(200, {"ok": True, "unchanged": True, "version": 5})
+                    else:
+                        self._send(200, {
+                            "ok": True,
+                            "unchanged": False,
+                            "version": 5,
+                            "emails": [{"id": "p1::c1"}],
+                            "counts": {"needsReply": 1},
+                        })
+                    return
+                self._send(404, {"ok": False})
+
+            def do_POST(self) -> None:
+                tok = self.headers.get("X-MailPulse-Token")
+                if tok != test_case.expected_token:
+                    self._send(401, {"ok": False, "error": "Unauthorized"})
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                test_case.received.append({"path": self.path, "body": body})
+                self._send(200, {"ok": True})
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg_path = Path(self.tmp.name) / "config.json"
+        self.cfg_path.write_text(
+            json.dumps({"host": "127.0.0.1", "port": self.port, "token": self.expected_token}),
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def test_fetch_state_and_unchanged(self) -> None:
+        client = widget.BridgeClient(self.cfg_path)
+        res1 = client.fetch_state(since_version=-1)
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["status"], "connected")
+        self.assertEqual(res1["data"]["version"], 5)
+        self.assertFalse(res1["data"]["unchanged"])
+
+        res2 = client.fetch_state(since_version=5)
+        self.assertTrue(res2["ok"])
+        self.assertTrue(res2["data"]["unchanged"])
+
+    def test_unauthorized_token(self) -> None:
+        bad_cfg = Path(self.tmp.name) / "bad.json"
+        bad_cfg.write_text(
+            json.dumps({"host": "127.0.0.1", "port": self.port, "token": "wrong"}),
+            encoding="utf-8",
+        )
+        client = widget.BridgeClient(bad_cfg)
+        res = client.fetch_state()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "unauthorized")
+
+    def test_actions_focus_and_ack(self) -> None:
+        client = widget.BridgeClient(self.cfg_path)
+
+        self.assertTrue(client.send_action("p1::c1", "snooze", minutes=30)["ok"])
+        self.assertTrue(client.focus_profile("p1", "p1::c1")["ok"])
+        self.assertTrue(client.ack_reminders(["p1::c1"])["ok"])
+
+        self.assertEqual(self.received[0]["path"], "/api/emails/p1%3A%3Ac1/action")
+        self.assertEqual(self.received[0]["body"], {"action": "snooze", "minutes": 30})
+        self.assertEqual(self.received[1]["path"], "/api/focus-profile")
+        self.assertEqual(self.received[1]["body"], {"profileId": "p1", "emailId": "p1::c1"})
+        self.assertEqual(self.received[2]["path"], "/api/reminders/ack")
+        self.assertEqual(self.received[2]["body"], {"emailIds": ["p1::c1"]})
+
+    def test_goal_methods(self) -> None:
+        client = widget.BridgeClient(self.cfg_path)
+        self.assertTrue(client.add_goal("Finish architecture deck", linked_email_id="p1::c1")["ok"])
+        self.assertTrue(client.goal_action("goal_123", "toggle")["ok"])
+        self.assertTrue(client.carry_over_goals()["ok"])
+        self.assertTrue(client.send_goal_recap()["ok"])
+        self.assertTrue(client.ack_goal_reminder("eod")["ok"])
+
+        self.assertEqual(self.received[0]["path"], "/api/goals")
+        self.assertEqual(self.received[0]["body"], {"text": "Finish architecture deck", "linkedEmailId": "p1::c1"})
+        self.assertEqual(self.received[1]["path"], "/api/goals/goal_123/action")
+        self.assertEqual(self.received[1]["body"], {"action": "toggle"})
+        self.assertEqual(self.received[2]["path"], "/api/goals/carry-over")
+        self.assertEqual(self.received[3]["path"], "/api/goals/send-recap")
+        self.assertEqual(self.received[4]["path"], "/api/goals/ack")
+        self.assertEqual(self.received[4]["body"], {"kind": "eod"})
+
+
+def _sample_state(version: int = 1, waiting_minutes: int = 14, needs_reply: int = 1, goals: list | None = None) -> dict:
+    goals_list = goals if goals is not None else [{"id": "g1", "text": "Review architecture", "done": False}]
+    return {
+        "ok": True,
+        "unchanged": False,
+        "version": version,
+        "profiles": [
+            {"profileId": "p1", "name": "Client A", "color": "#6366f1", "status": "online", "watchingInbox": True},
+        ],
+        "emails": [
+            {
+                "id": "p1::c1",
+                "profileId": "p1",
+                "profileName": "Client A",
+                "profileColor": "#6366f1",
+                "sender": "Sarah Chen",
+                "subject": "Approval needed: Q1 rollout window",
+                "summary": "Please approve before 5 PM.",
+                "actionTag": "Approval",
+                "priority": "critical",
+                "waitingMinutes": waiting_minutes,
+                "summarySource": "local",
+            }
+        ],
+        "allUnread": [],
+        "snoozed": [],
+        "filtered": [],
+        "dueReminders": [],
+        "goals": goals_list,
+        "goalScorecard": {
+            "goalsDone": sum(1 for g in goals_list if g.get("done")),
+            "goalsTotal": len(goals_list),
+            "goalsPending": sum(1 for g in goals_list if not g.get("done")),
+            "repliedToday": 0,
+            "pendingReplies": needs_reply,
+            "yesterdayPendingCount": 0,
+        },
+        "counts": {
+            "needsReply": needs_reply,
+            "critical": 1,
+            "high": 0,
+            "snoozed": 0,
+            "unread": needs_reply,
+            "filtered": 0,
+            "goalsDone": sum(1 for g in goals_list if g.get("done")),
+            "goalsTotal": len(goals_list),
+            "goalsPending": sum(1 for g in goals_list if not g.get("done")),
+        },
+    }
+
+
+class MultiMonitorGeometryTest(unittest.TestCase):
+    def test_format_geometry_and_position(self) -> None:
+        self.assertEqual(widget.format_geometry(384, 510, 2400, 300), "384x510+2400+300")
+        self.assertEqual(widget.format_geometry(180, 40, -1600, 900), "180x40+-1600+900")
+        self.assertEqual(widget.format_position(2400, 500), "+2400+500")
+        self.assertEqual(widget.format_position(-200, 50), "+-200+50")
+
+    def test_clamp_window_rect_multi_monitor(self) -> None:
+        # Primary monitor initial placement
+        primary = (0, 0, 1920, 1032)
+        x, y, anchor = widget.clamp_window_rect(200, 40, None, primary)
+        self.assertEqual((x, y), (1920 - 16 - 200, 1032 - 16 - 40))
+        self.assertEqual(anchor, (1920 - 16, 1032 - 16))
+
+        # Right secondary monitor
+        right_mon = (1920, 222, 3840, 1254)
+        x, y, anchor = widget.clamp_window_rect(200, 40, (2600, 540), right_mon)
+        self.assertEqual((x, y), (2400, 500))
+        self.assertEqual(anchor, (2600, 540))
+
+        # Left secondary monitor (negative X coordinates)
+        left_mon = (-1920, 0, 0, 1040)
+        x, y, anchor = widget.clamp_window_rect(200, 40, (-500, 600), left_mon)
+        self.assertEqual((x, y), (-700, 560))
+        self.assertEqual(anchor, (-500, 600))
+
+    def test_get_work_area_with_point(self) -> None:
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            left, top, right, bottom = widget.get_work_area(root, point=(100, 100))
+            self.assertGreater(right, left)
+            self.assertGreater(bottom, top)
+        finally:
+            root.destroy()
+
+
+class WidgetStabilityAndMonitorTest(unittest.TestCase):
+    def _make_app(self) -> tuple[tk.Tk, widget.MailPulseDesktopWidget]:
+        root = tk.Tk()
+        root.withdraw()
+        client = widget.BridgeClient(Path(tempfile.gettempdir()) / "nonexistent-mailpulse-cfg.json")
+        app = widget.MailPulseDesktopWidget(root, client, smoke_test=False, start_poller=False)
+        return root, app
+
+    def test_pill_stability_across_polls(self) -> None:
+        root, app = self._make_app()
+        try:
+            st1 = _sample_state(version=1, needs_reply=1)
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st1})
+            row_id = str(app._pill_row)
+            dot_id = str(app._pill_dot)
+            lbl_id = str(app._pill_label)
+            geom_after_first = app._last_geom
+
+            with mock.patch.object(root, "geometry", wraps=root.geometry) as geom_spy:
+                # Repeated identical poll (even with unchanged: false) should be a full no-op
+                app._handle_poll_result({"ok": True, "status": "connected", "data": st1})
+                self.assertEqual(geom_spy.call_count, 0)
+                self.assertEqual(str(app._pill_row), row_id)
+                self.assertEqual(str(app._pill_dot), dot_id)
+                self.assertEqual(str(app._pill_label), lbl_id)
+
+                # Changing count updates label in place without destroying widgets
+                st2 = _sample_state(version=2, needs_reply=2)
+                app._handle_poll_result({"ok": True, "status": "connected", "data": st2})
+                self.assertEqual(str(app._pill_row), row_id)
+                self.assertEqual(str(app._pill_dot), dot_id)
+                self.assertEqual(str(app._pill_label), lbl_id)
+                self.assertEqual(app._pill_label.cget("text"), "2 to reply")
+                self.assertEqual(app._last_geom, geom_after_first)
+        finally:
+            app.quit_app()
+
+    def test_drawer_stability_minute_tick_notice_pin_and_goals_entry(self) -> None:
+        root, app = self._make_app()
+        try:
+            st1 = _sample_state(version=1, waiting_minutes=14)
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st1})
+            app._toggle_expand(True)
+
+            canvas_id = str(app._canvas)
+            tab_id = str(app._tab_buttons["needsReply"])
+            card_ref = app._email_card_refs["p1::c1"]
+            outer_id = str(card_ref["outer"])
+            time_id = str(card_ref["time_lbl"])
+
+            # Identical poll preserves all widgets
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st1})
+            self.assertEqual(str(app._canvas), canvas_id)
+            self.assertEqual(str(app._tab_buttons["needsReply"]), tab_id)
+            self.assertEqual(str(app._email_card_refs["p1::c1"]["outer"]), outer_id)
+
+            # Minute tick updates ONLY the time label in place
+            st2 = _sample_state(version=2, waiting_minutes=15)
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st2})
+            self.assertEqual(str(app._email_card_refs["p1::c1"]["outer"]), outer_id)
+            self.assertEqual(str(app._email_card_refs["p1::c1"]["time_lbl"]), time_id)
+            self.assertEqual(app._email_card_refs["p1::c1"]["time_lbl"].cget("text"), "15m")
+
+            # Notice show/clear and pin toggle leave cards intact
+            app._show_notice("Saved!")
+            app._clear_notice()
+            app._toggle_pin()
+            self.assertEqual(str(app._email_card_refs["p1::c1"]["outer"]), outer_id)
+            self.assertEqual(app._pin_btn.cget("text"), "Unpin")
+
+            # Goals tab preserves Entry widget and typed text across poll updates
+            app.active_tab = "goals"
+            app._render_main()
+            entry_id = str(app._goals_entry)
+            app.goal_entry_var.set("Drafting new goal")
+
+            st3 = _sample_state(
+                version=3,
+                goals=[
+                    {"id": "g1", "text": "Review architecture", "done": False},
+                    {"id": "g2", "text": "Send deck", "done": False},
+                ],
+            )
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st3})
+            self.assertEqual(str(app._goals_entry), entry_id)
+            self.assertEqual(app.goal_entry_var.get(), "Drafting new goal")
+        finally:
+            app.quit_app()
+
+    def test_multi_monitor_position_preserved_across_refresh_and_expand(self) -> None:
+        mon1 = (0, 0, 1920, 1032)
+        mon2 = (1920, 222, 3840, 1254)
+
+        def fake_work_area(_win: tk.Misc, point: tuple[int, int] | None = None) -> tuple[int, int, int, int]:
+            if point is not None and point[0] >= 1920:
+                return mon2
+            return mon1
+
+        with mock.patch.object(widget, "get_work_area", side_effect=fake_work_area):
+            root, app = self._make_app()
+            try:
+                st1 = _sample_state(version=1, needs_reply=1)
+                app._handle_poll_result({"ok": True, "status": "connected", "data": st1})
+                w, h, _x, _y = app._last_geom
+
+                # Simulate user dragging pill onto Monitor 2
+                app._last_geom = (w, h, 2400, 500)
+                app.anchor_pos = (2400 + w, 500 + h)
+
+                # Unchanged poll keeps widget on Monitor 2
+                app._handle_poll_result({"ok": True, "status": "connected", "data": st1})
+                self.assertGreaterEqual(app._last_geom[2], 1920)
+                self.assertEqual((app._last_geom[2], app._last_geom[3]), (2400, 500))
+
+                # Width-changing poll keeps widget on Monitor 2
+                st_wide = _sample_state(version=2, needs_reply=0)
+                st_wide["counts"]["unread"] = 12
+                app._handle_poll_result({"ok": True, "status": "connected", "data": st_wide})
+                self.assertGreaterEqual(app._last_geom[2], 1920)
+
+                # Expanding to drawer keeps widget on Monitor 2
+                app._toggle_expand(True)
+                self.assertGreaterEqual(app._last_geom[2], 1920)
+                self.assertLessEqual(app._last_geom[2] + app._last_geom[0], mon2[2])
+                self.assertGreaterEqual(app._last_geom[3], mon2[1])
+                self.assertLessEqual(app._last_geom[3] + app._last_geom[1], mon2[3])
+
+                # Collapsing back to pill keeps widget on Monitor 2
+                app._toggle_expand(False)
+                self.assertGreaterEqual(app._last_geom[2], 1920)
+            finally:
+                app.quit_app()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,17 @@
+{
+  "name": "mailpulse-email-watcher",
+  "version": "1.0.0",
+  "description": "Multi-profile Edge browser extension and local bridge for monitoring, summarizing, and reminding you of important Outlook Web emails.",
+  "private": true,
+  "scripts": {
+    "start": "node bridge/server.js",
+    "widget": "python desktop/widget.py",
+    "test": "node --test tests/*.test.js",
+    "test:desktop": "python tests/desktop-widget.test.py",
+    "generate-icons": "node scripts/generate-icons.js",
+    "check": "node scripts/verify-project.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

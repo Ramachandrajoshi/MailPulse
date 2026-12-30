@@ -1,0 +1,78 @@
+{
+  "manifest_version": 3,
+  "name": "MailPulse — Multi-Account Outlook Assistant",
+  "version": "1.0.0",
+  "description": "Continuously monitors logged-in Outlook Web tabs across Edge profiles, summarizes important emails, and reminds you from a small corner widget. Zero tenant permissions required.",
+  "permissions": [
+    "storage",
+    "alarms",
+    "notifications",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://outlook.office.com/*",
+    "https://outlook.office365.com/*",
+    "https://outlook.cloud.microsoft/*",
+    "https://outlook.live.com/*",
+    "https://*.outlook.office.com/*",
+    "https://*.outlook.office365.com/*",
+    "https://*.outlook.cloud.microsoft/*",
+    "https://*.outlook.live.com/*",
+    "https://outlook.microsoft.com/*",
+    "https://*.mcas.ms/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "MailPulse Settings & Status",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "background": {
+    "service_worker": "background/service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://outlook.office.com/*",
+        "https://outlook.office365.com/*",
+        "https://outlook.cloud.microsoft/*",
+        "https://outlook.live.com/*",
+        "https://*.outlook.office.com/*",
+        "https://*.outlook.office365.com/*",
+        "https://*.outlook.cloud.microsoft/*",
+        "https://*.outlook.live.com/*",
+        "https://outlook.microsoft.com/*",
+        "https://*.mcas.ms/*"
+      ],
+      "js": [
+        "shared/constants.js",
+        "content/outlook-parser.js",
+        "content/outlook-watcher.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "shared/constants.js",
+        "content/corner-widget.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

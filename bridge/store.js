@@ -1,0 +1,905 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { atomicWriteJson, DEFAULT_DATA_DIR } = require('./config');
+const { analyzeEmailLocal, TRIAGE_VERSION } = require('./summarizer');
+const { evaluateReminders } = require('./reminder-engine');
+const { getLocalDateKey, getPreviousDateKey, computeGoalScorecard, evaluateGoalReminder } = require('./goals');
+
+const MAX_EMAILS = 500;
+const PRUNE_NON_ACTIVE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const PRUNE_GOALS_DAYS = 30;
+const FOCUS_TTL_MS = 45 * 1000; // 45 seconds
+const PROFILE_STALE_MS = 90 * 1000;
+const PROFILE_OFFLINE_MS = 5 * 60 * 1000;
+
+function sha1Short(text) {
+  return crypto.createHash('sha1').update(String(text || '')).digest('hex').slice(0, 12);
+}
+
+function computeContentFingerprint(msg) {
+  const preview = String(msg.preview || '').trim();
+  const timeText = String(msg.timeText || '').trim();
+  const bodyLen = String(msg.bodyExcerpt || '').trim().length;
+  return sha1Short(`${preview}|${timeText}|${bodyLen > 0 ? Math.min(bodyLen, 200) : 0}`);
+}
+
+function computeThreadFingerprint(msg) {
+  const preview = String(msg.preview || '').trim();
+  const timeText = String(msg.timeText || '').trim();
+  return sha1Short(`${preview}|${timeText}`);
+}
+
+class MailPulseStore {
+  constructor(dataDir = DEFAULT_DATA_DIR, options = {}) {
+    this.dataDir = dataDir;
+    this.statePath = path.join(dataDir, 'state.json');
+    this.saveDebounceMs = options.saveDebounceMs ?? 250;
+    this._saveTimer = null;
+    this.state = {
+      version: 1,
+      profiles: {},
+      emails: {},
+      focusRequests: {},
+      goals: {},
+      goalMeta: {
+        lastRemindedAt: null,
+        lastTeamsRemindedAt: null,
+        eodSentDate: '',
+        eodTeamsSentDate: '',
+      },
+    };
+    this._load();
+  }
+
+  _load() {
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    if (!fs.existsSync(this.statePath)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.statePath, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        const gm = parsed.goalMeta && typeof parsed.goalMeta === 'object' ? parsed.goalMeta : {};
+        this.state = {
+          version: Number(parsed.version) >= 1 ? Number(parsed.version) : 1,
+          profiles: parsed.profiles && typeof parsed.profiles === 'object' ? parsed.profiles : {},
+          emails: parsed.emails && typeof parsed.emails === 'object' ? parsed.emails : {},
+          focusRequests: parsed.focusRequests && typeof parsed.focusRequests === 'object' ? parsed.focusRequests : {},
+          goals: parsed.goals && typeof parsed.goals === 'object' ? parsed.goals : {},
+          goalMeta: {
+            lastRemindedAt: gm.lastRemindedAt || null,
+            lastTeamsRemindedAt: gm.lastTeamsRemindedAt || null,
+            eodSentDate: typeof gm.eodSentDate === 'string' ? gm.eodSentDate : '',
+            eodTeamsSentDate: typeof gm.eodTeamsSentDate === 'string' ? gm.eodTeamsSentDate : '',
+          },
+        };
+      }
+    } catch {
+      // Corrupt state file — start clean rather than crashing the bridge
+      this.state = {
+        version: 1,
+        profiles: {},
+        emails: {},
+        focusRequests: {},
+        goals: {},
+        goalMeta: { lastRemindedAt: null, lastTeamsRemindedAt: null, eodSentDate: '', eodTeamsSentDate: '' },
+      };
+    }
+  }
+
+  _bumpVersion() {
+    this.state.version += 1;
+    this._scheduleSave();
+  }
+
+  _scheduleSave() {
+    if (this._saveTimer) return;
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      this.flush();
+    }, this.saveDebounceMs);
+    if (typeof this._saveTimer.unref === 'function') {
+      this._saveTimer.unref();
+    }
+  }
+
+  flush() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+    try {
+      atomicWriteJson(this.statePath, this.state);
+    } catch (err) {
+      // Keep running in memory; caller logs if needed
+      console.error('[MailPulse Store] Failed to persist state:', err.message);
+    }
+  }
+
+  upsertProfileBatch(profileMeta, rawMessages, config, options = {}) {
+    const now = options.now ?? Date.now();
+    const onNeedsLlm = typeof options.onNeedsLlm === 'function' ? options.onNeedsLlm : null;
+    const watchingInbox = options.watchingInbox !== false;
+    const folder = typeof options.folder === 'string' ? options.folder : '';
+    const readingPane = options.readingPane && typeof options.readingPane === 'object' ? options.readingPane : null;
+
+    const profileId = String(profileMeta?.profileId || '').trim();
+    if (!profileId) {
+      return { changed: false, version: this.state.version, focusRequest: null, llmCandidates: [] };
+    }
+
+    let changed = false;
+    const prevProfile = this.state.profiles[profileId] || {};
+    const hadBaselineSync = Boolean(prevProfile.hasSyncedInbox);
+    const nextProfile = {
+      profileId,
+      name: String(profileMeta.name || prevProfile.name || 'Outlook Profile').trim().slice(0, 40),
+      color: /^#[0-9a-f]{6}$/i.test(profileMeta.color || '') ? profileMeta.color : (prevProfile.color || '#6366f1'),
+      accountEmail: String(profileMeta.accountEmail || prevProfile.accountEmail || '').trim().slice(0, 120),
+      host: String(profileMeta.host || prevProfile.host || '').trim().slice(0, 120),
+      folder: folder || prevProfile.folder || '',
+      watchingInbox,
+      status: 'online',
+      lastHeartbeatAt: now,
+      unreadCount: prevProfile.unreadCount || 0,
+      hasSyncedInbox: hadBaselineSync,
+    };
+
+    const metaChanged =
+      prevProfile.name !== nextProfile.name ||
+      prevProfile.color !== nextProfile.color ||
+      prevProfile.accountEmail !== nextProfile.accountEmail ||
+      prevProfile.host !== nextProfile.host ||
+      prevProfile.folder !== nextProfile.folder ||
+      prevProfile.watchingInbox !== nextProfile.watchingInbox ||
+      !prevProfile.lastHeartbeatAt ||
+      (now - prevProfile.lastHeartbeatAt > 60000);
+
+    this.state.profiles[profileId] = nextProfile;
+    if (metaChanged) changed = true;
+
+    const llmCandidates = [];
+    let newArrivalCount = 0;
+    const messages = Array.isArray(rawMessages) ? rawMessages : [];
+
+    // Apply reading pane excerpt to matching message if present
+    if (readingPane && readingPane.bodyExcerpt) {
+      const rpConvId = readingPane.convId ? String(readingPane.convId).trim() : '';
+      const rpSubject = String(readingPane.subject || '').trim().toLowerCase();
+      for (const msg of messages) {
+        if (!msg || typeof msg !== 'object') continue;
+        const msgConvId = String(msg.convId || '').trim();
+        const msgSubject = String(msg.subject || '').trim().toLowerCase();
+        if ((rpConvId && msgConvId === rpConvId) || (!rpConvId && rpSubject && msgSubject === rpSubject)) {
+          if (!msg.bodyExcerpt || msg.bodyExcerpt.length < readingPane.bodyExcerpt.length) {
+            msg.bodyExcerpt = String(readingPane.bodyExcerpt).slice(0, 1500);
+          }
+        }
+      }
+      // Also enrich already-stored email if user opened it while not in the visible list batch
+      if (rpConvId) {
+        const directId = `${profileId}::${rpConvId}`;
+        const existing = this.state.emails[directId];
+        if (existing && (!existing.bodyExcerpt || existing.bodyExcerpt.length < readingPane.bodyExcerpt.length)) {
+          existing.bodyExcerpt = String(readingPane.bodyExcerpt).slice(0, 1500);
+          existing.contentFingerprint = computeContentFingerprint(existing);
+          const local = analyzeEmailLocal(existing, config);
+          Object.assign(existing, {
+            summary: local.summary,
+            actionTag: local.actionTag,
+            importanceScore: local.importanceScore,
+            priority: local.priority,
+            needsReply: local.needsReply,
+            reasons: local.reasons,
+            summarySource: 'local',
+            lastUpdatedAt: now,
+          });
+          changed = true;
+          llmCandidates.push({ email: { ...existing }, localResult: local });
+        }
+      }
+    }
+
+    // Only ingest message list if the user is viewing an Inbox-like folder
+    if (watchingInbox && messages.length > 0) {
+      for (const raw of messages) {
+        if (!raw || typeof raw !== 'object') continue;
+        const convId = String(raw.convId || '').trim();
+        if (!convId) continue;
+
+        const id = `${profileId}::${convId}`;
+        const existing = this.state.emails[id];
+        const bodyExcerpt = String(raw.bodyExcerpt || existing?.bodyExcerpt || '').trim().slice(0, 1500);
+
+        const normalized = {
+          sender: String(raw.sender || existing?.sender || 'Unknown sender').trim().slice(0, 120),
+          senderEmail: String(raw.senderEmail || existing?.senderEmail || '').trim().toLowerCase().slice(0, 160),
+          subject: String(raw.subject || existing?.subject || '(No subject)').trim().slice(0, 240),
+          preview: String(raw.preview || '').trim().slice(0, 400),
+          bodyExcerpt,
+          timeText: String(raw.timeText || existing?.timeText || '').trim().slice(0, 48),
+          categories: Array.isArray(raw.categories)
+            ? raw.categories.map((c) => String(c || '').trim()).filter(Boolean).slice(0, 8)
+            : (Array.isArray(existing?.categories) ? existing.categories : []),
+          unread: Boolean(raw.unread),
+          flagged: Boolean(raw.flagged),
+          highImportance: Boolean(raw.highImportance),
+          mentioned: Boolean(raw.mentioned),
+          hasAttachments: Boolean(raw.hasAttachments),
+          replied: Boolean(raw.replied),
+        };
+
+        const contentFingerprint = computeContentFingerprint(normalized);
+        const threadFingerprint = computeThreadFingerprint(normalized);
+
+        if (!existing) {
+          const local = analyzeEmailLocal(normalized, config);
+          const willUseLlm = Boolean(
+            onNeedsLlm &&
+            config.summarizer?.provider &&
+            config.summarizer.provider !== 'local' &&
+            !local.isNoise &&
+            local.importanceScore >= (config.summarizer.minScoreForLlm ?? 30)
+          );
+          const shouldAlertArrival = Boolean(
+            hadBaselineSync &&
+            normalized.unread &&
+            !normalized.replied &&
+            !local.isNoise &&
+            (!local.isAutomated || normalized.flagged)
+          );
+          if (shouldAlertArrival && !willUseLlm) newArrivalCount += 1;
+          const record = {
+            id,
+            profileId,
+            profileName: nextProfile.name,
+            profileColor: nextProfile.color,
+            accountEmail: nextProfile.accountEmail,
+            convId,
+            ...normalized,
+            summary: local.summary,
+            actionTag: local.actionTag,
+            importanceScore: local.importanceScore,
+            priority: local.priority,
+            needsReply: local.needsReply,
+            reasons: local.reasons,
+            summarySource: 'local',
+            isNoise: Boolean(local.isNoise),
+            noiseReason: local.noiseReason || '',
+            triageVersion: local.triageVersion || TRIAGE_VERSION,
+            pendingLlmTriage: Boolean(willUseLlm && shouldAlertArrival),
+            status: 'active',
+            boosted: false,
+            snoozedUntil: null,
+            firstSeenAt: now,
+            lastSeenAt: now,
+            lastUpdatedAt: now,
+            lastRemindedAt: null,
+            teamsNotifiedAt: null,
+            teamsNotifiedFingerprint: '',
+            isNewArrival: shouldAlertArrival,
+            newArrivalAcked: !shouldAlertArrival,
+            contentFingerprint,
+            threadFingerprint,
+          };
+          this.state.emails[id] = record;
+          changed = true;
+          if (!local.isNoise) {
+            llmCandidates.push({ email: { ...record }, localResult: local });
+          }
+          continue;
+        }
+
+        const flagsChanged =
+          existing.unread !== normalized.unread ||
+          existing.flagged !== normalized.flagged ||
+          existing.highImportance !== normalized.highImportance ||
+          existing.mentioned !== normalized.mentioned ||
+          existing.replied !== normalized.replied ||
+          existing.hasAttachments !== normalized.hasAttachments;
+
+        const bodyExpanded = normalized.bodyExcerpt.length > (existing.bodyExcerpt || '').length + 20;
+        const threadChanged = existing.threadFingerprint !== threadFingerprint;
+        const contentChanged = existing.contentFingerprint !== contentFingerprint;
+
+        // Auto-reopen resolved/dismissed thread when a new unread reply arrives
+        let reopened = false;
+        if ((existing.status === 'done' || existing.status === 'dismissed') && normalized.unread && (threadChanged || !existing.unread)) {
+          existing.status = 'active';
+          existing.snoozedUntil = null;
+          existing.lastRemindedAt = null;
+          existing.teamsNotifiedAt = null;
+          existing.firstSeenAt = now;
+          reopened = true;
+          changed = true;
+        }
+
+        // Flag a new unread reply on an existing thread as a new arrival (after baseline sync)
+        const replyArrived = hadBaselineSync && normalized.unread && !normalized.replied && threadChanged;
+        if (replyArrived) {
+          existing.isNewArrival = true;
+          existing.newArrivalAcked = false;
+          existing.teamsNotifiedAt = null;
+          existing.firstSeenAt = now;
+          newArrivalCount += 1;
+          changed = true;
+        }
+
+        // Reading an email in Edge clears any stale "New Email" arrival alert
+        if (existing.unread && !normalized.unread && existing.isNewArrival) {
+          existing.isNewArrival = false;
+          existing.newArrivalAcked = true;
+          changed = true;
+        }
+
+        // Replying in Outlook automatically completes the reminder (auto-reopens if a new unread reply arrives)
+        if (!existing.replied && normalized.replied && existing.status === 'active') {
+          existing.status = 'done';
+          existing.needsReply = false;
+          existing.snoozedUntil = null;
+          existing.isNewArrival = false;
+          existing.newArrivalAcked = true;
+          existing.pendingLlmTriage = false;
+          existing.resolvedAt = now;
+          existing.resolvedBy = 'replied';
+          this._autoCompleteLinkedGoals(id, now);
+          changed = true;
+        }
+
+        // Sync profile display info if user renamed/recolored the profile
+        if (
+          existing.profileName !== nextProfile.name ||
+          existing.profileColor !== nextProfile.color ||
+          existing.accountEmail !== nextProfile.accountEmail
+        ) {
+          existing.profileName = nextProfile.name;
+          existing.profileColor = nextProfile.color;
+          existing.accountEmail = nextProfile.accountEmail;
+          changed = true;
+        }
+
+        existing.lastSeenAt = now;
+
+        if (flagsChanged || contentChanged || bodyExpanded || reopened) {
+          Object.assign(existing, normalized, {
+            contentFingerprint,
+            threadFingerprint,
+            lastUpdatedAt: now,
+          });
+          const local = analyzeEmailLocal(existing, config);
+          const preserveLlm = existing.summarySource && existing.summarySource !== 'local' && !contentChanged && !bodyExpanded && !reopened;
+          existing.importanceScore = local.importanceScore;
+          existing.priority = local.priority;
+          existing.reasons = local.reasons;
+          existing.triageVersion = local.triageVersion || TRIAGE_VERSION;
+          if (local.isNoise && !existing.boosted) {
+            existing.isNoise = true;
+            existing.noiseReason = local.noiseReason || '';
+            existing.needsReply = false;
+            existing.actionTag = 'Filtered';
+            existing.isNewArrival = false;
+            existing.newArrivalAcked = true;
+            existing.pendingLlmTriage = false;
+          } else if (!preserveLlm) {
+            existing.summary = local.summary;
+            existing.actionTag = local.actionTag;
+            existing.needsReply = local.needsReply;
+            existing.summarySource = 'local';
+            existing.isNoise = Boolean(local.isNoise);
+            existing.noiseReason = local.noiseReason || '';
+            llmCandidates.push({ email: { ...existing }, localResult: local });
+          } else if (existing.replied) {
+            existing.needsReply = false;
+            existing.actionTag = 'Replied';
+          }
+          changed = true;
+        }
+      }
+
+      // Recompute profile unread count from stored active non-noise emails
+      let unreadCount = 0;
+      for (const e of Object.values(this.state.emails)) {
+        if (e.profileId === profileId && e.status === 'active' && e.unread && (!e.isNoise || e.boosted)) {
+          unreadCount += 1;
+        }
+      }
+      if (nextProfile.unreadCount !== unreadCount) {
+        nextProfile.unreadCount = unreadCount;
+        changed = true;
+      }
+      if (!nextProfile.hasSyncedInbox) {
+        nextProfile.hasSyncedInbox = true;
+        changed = true;
+      }
+    }
+
+    this._prune(now);
+
+    if (changed) {
+      this._bumpVersion();
+    } else {
+      // Persist heartbeat occasionally without bumping UI version unnecessarily
+      this._scheduleSave();
+    }
+
+    if (onNeedsLlm && llmCandidates.length > 0) {
+      for (const candidate of llmCandidates) {
+        onNeedsLlm(candidate.email, candidate.localResult);
+      }
+    }
+
+    const focusRequest = this.consumeFocusRequest(profileId, now);
+    return {
+      changed,
+      version: this.state.version,
+      focusRequest,
+      llmCandidates,
+      newArrivalCount,
+      unreadCount: nextProfile.unreadCount,
+      isFirstInboxSync: watchingInbox && messages.length > 0 && !hadBaselineSync,
+    };
+  }
+
+  _prune(now = Date.now()) {
+    const entries = Object.entries(this.state.emails);
+    let removed = false;
+
+    for (const [id, email] of entries) {
+      if ((email.status === 'done' || email.status === 'dismissed') && (now - (email.lastSeenAt || email.firstSeenAt || 0)) > PRUNE_NON_ACTIVE_MS) {
+        delete this.state.emails[id];
+        removed = true;
+      }
+    }
+
+    const remaining = Object.values(this.state.emails);
+    if (remaining.length > MAX_EMAILS) {
+      remaining.sort((a, b) => {
+        const aActive = a.status === 'active' ? 1 : 0;
+        const bActive = b.status === 'active' ? 1 : 0;
+        if (aActive !== bActive) return aActive - bActive; // drop non-active first
+        return (a.lastSeenAt || a.firstSeenAt || 0) - (b.lastSeenAt || b.firstSeenAt || 0);
+      });
+      const toDrop = remaining.length - MAX_EMAILS;
+      for (let i = 0; i < toDrop; i++) {
+        delete this.state.emails[remaining[i].id];
+        removed = true;
+      }
+    }
+
+    return removed;
+  }
+
+  updateLlmSummary(emailId, llmResult, now = Date.now()) {
+    const email = this.state.emails[emailId];
+    if (!email || !llmResult) return false;
+    if (!llmResult.source || llmResult.source === 'local') return false;
+
+    email.summary = llmResult.summary;
+    email.actionTag = llmResult.actionTag;
+    email.needsReply = email.replied ? false : Boolean(llmResult.needsReply);
+    email.importanceScore = llmResult.importanceScore;
+    email.priority = llmResult.priority;
+    email.reasons = llmResult.reasons;
+    email.summarySource = llmResult.source;
+    email.isNoise = Boolean(llmResult.isNoise && !email.boosted);
+    email.noiseReason = email.isNoise ? (llmResult.noiseReason || 'Filtered by AI') : '';
+    email.triageVersion = llmResult.triageVersion || TRIAGE_VERSION;
+    email.pendingLlmTriage = false;
+    if (email.isNoise) {
+      email.needsReply = false;
+      email.isNewArrival = false;
+      email.newArrivalAcked = true;
+    }
+    email.lastUpdatedAt = now;
+    this._bumpVersion();
+    return true;
+  }
+
+  clearPendingLlmTriage(emailId, now = Date.now()) {
+    const email = this.state.emails[emailId];
+    if (!email || !email.pendingLlmTriage) return false;
+    email.pendingLlmTriage = false;
+    email.lastUpdatedAt = now;
+    this._bumpVersion();
+    return true;
+  }
+
+  rescoreAllActive(config, now = Date.now(), options = {}) {
+    const onNeedsLlm = typeof options.onNeedsLlm === 'function' ? options.onNeedsLlm : null;
+    const forceLlmRetriage = Boolean(options.forceLlmRetriage);
+    let changed = false;
+    for (const email of Object.values(this.state.emails)) {
+      if (email.status !== 'active') continue;
+      const prevTriage = Number(email.triageVersion || 0);
+      const local = analyzeEmailLocal(email, config);
+      const keepLlmSummary = email.summarySource && email.summarySource !== 'local' && !forceLlmRetriage && prevTriage >= TRIAGE_VERSION;
+
+      email.importanceScore = local.importanceScore;
+      email.priority = local.priority;
+      email.reasons = local.reasons;
+      email.triageVersion = local.triageVersion || TRIAGE_VERSION;
+
+      if (local.isNoise && !email.boosted) {
+        email.isNoise = true;
+        email.noiseReason = local.noiseReason || '';
+        email.needsReply = false;
+        email.actionTag = 'Filtered';
+        email.isNewArrival = false;
+        email.newArrivalAcked = true;
+        email.pendingLlmTriage = false;
+      } else if (!keepLlmSummary) {
+        email.isNoise = Boolean(local.isNoise && !email.boosted);
+        email.noiseReason = email.isNoise ? (local.noiseReason || '') : '';
+        email.summary = local.summary;
+        email.actionTag = local.actionTag;
+        email.needsReply = local.needsReply;
+        email.summarySource = 'local';
+        if (onNeedsLlm && !email.isNoise && (prevTriage < TRIAGE_VERSION || forceLlmRetriage)) {
+          onNeedsLlm({ ...email }, local);
+        }
+      }
+      email.lastUpdatedAt = now;
+      changed = true;
+    }
+    if (changed) {
+      this._bumpVersion();
+    }
+    return changed;
+  }
+
+  applyEmailAction(emailId, action, payload = {}, now = Date.now()) {
+    const email = this.state.emails[emailId];
+    if (!email) {
+      return { ok: false, error: 'Email not found' };
+    }
+
+    switch (action) {
+      case 'done':
+        email.status = 'done';
+        email.snoozedUntil = null;
+        email.resolvedAt = now;
+        email.resolvedBy = 'done';
+        this._autoCompleteLinkedGoals(emailId, now);
+        break;
+      case 'dismiss':
+        email.status = 'dismissed';
+        email.snoozedUntil = null;
+        break;
+      case 'reopen':
+        email.status = 'active';
+        email.snoozedUntil = null;
+        email.lastRemindedAt = null;
+        break;
+      case 'snooze': {
+        const until = Number(payload.until);
+        const minutes = Number(payload.minutes);
+        if (Number.isFinite(until) && until > now) {
+          email.snoozedUntil = Math.round(until);
+        } else {
+          const mins = Number.isFinite(minutes) && minutes > 0 ? Math.min(minutes, 14 * 24 * 60) : 60;
+          email.snoozedUntil = now + mins * 60000;
+        }
+        email.status = 'active';
+        email.lastRemindedAt = now;
+        break;
+      }
+      case 'unsnooze':
+        email.snoozedUntil = null;
+        email.status = 'active';
+        email.lastRemindedAt = null;
+        break;
+      case 'boost':
+        email.boosted = true;
+        email.isNoise = false;
+        email.noiseReason = '';
+        email.status = 'active';
+        email.snoozedUntil = null;
+        if (email.priority === 'low' || email.priority === 'normal') {
+          email.needsReply = true;
+        }
+        break;
+      case 'unboost':
+        email.boosted = false;
+        break;
+      case 'mute_sender':
+        email.isNoise = true;
+        email.noiseReason = `Muted sender (${email.senderEmail || email.sender || 'sender'})`;
+        email.boosted = false;
+        email.needsReply = false;
+        email.isNewArrival = false;
+        email.newArrivalAcked = true;
+        email.pendingLlmTriage = false;
+        email.priority = 'low';
+        email.importanceScore = 5;
+        email.actionTag = 'Filtered';
+        break;
+      default:
+        return { ok: false, error: `Unsupported action: ${action}` };
+    }
+
+    email.lastUpdatedAt = now;
+    this._bumpVersion();
+    return { ok: true, email: { ...email }, version: this.state.version };
+  }
+
+  markReminded(emailIds, now = Date.now()) {
+    const ids = Array.isArray(emailIds) ? emailIds : [];
+    let count = 0;
+    for (const id of ids) {
+      const email = this.state.emails[id];
+      if (email) {
+        email.lastRemindedAt = now;
+        email.isNewArrival = false;
+        email.newArrivalAcked = true;
+        count += 1;
+      }
+    }
+    if (count > 0) {
+      this._scheduleSave();
+    }
+    return count;
+  }
+
+  markTeamsNotified(emailId, now = Date.now()) {
+    const email = this.state.emails[emailId];
+    if (!email) return false;
+    email.teamsNotifiedAt = now;
+    email.teamsNotifiedFingerprint = String(email.threadFingerprint || '');
+    this._scheduleSave();
+    return true;
+  }
+
+  _autoCompleteLinkedGoals(emailId, now = Date.now()) {
+    if (!emailId || !this.state.goals) return 0;
+    const today = getLocalDateKey(now);
+    let completed = 0;
+    for (const goal of Object.values(this.state.goals)) {
+      if (goal && goal.date === today && !goal.done && goal.linkedEmailId === emailId) {
+        goal.done = true;
+        goal.completedAt = now;
+        completed += 1;
+      }
+    }
+    return completed;
+  }
+
+  _pruneGoals(now = Date.now()) {
+    const cutoff = now - PRUNE_GOALS_DAYS * 86400000;
+    for (const [gid, g] of Object.entries(this.state.goals || {})) {
+      if (!g || (g.createdAt && g.createdAt < cutoff)) {
+        delete this.state.goals[gid];
+      }
+    }
+  }
+
+  addGoal({ text, linkedEmailId = null, date = null } = {}, now = Date.now()) {
+    const cleanText = String(text || '').trim().slice(0, 200);
+    if (!cleanText) return { ok: false, error: 'Goal text is required' };
+    const goalDate = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getLocalDateKey(now);
+    const id = `goal_${crypto.randomBytes(6).toString('hex')}`;
+    const goal = {
+      id,
+      date: goalDate,
+      text: cleanText,
+      done: false,
+      completedAt: null,
+      linkedEmailId: linkedEmailId ? String(linkedEmailId) : null,
+      createdAt: now,
+    };
+    this.state.goals[id] = goal;
+    this._pruneGoals(now);
+    this._bumpVersion();
+    return { ok: true, goal: { ...goal }, version: this.state.version };
+  }
+
+  applyGoalAction(goalId, action, now = Date.now()) {
+    const goal = this.state.goals?.[goalId];
+    if (!goal) return { ok: false, error: 'Goal not found' };
+
+    switch (action) {
+      case 'toggle':
+        goal.done = !goal.done;
+        goal.completedAt = goal.done ? now : null;
+        break;
+      case 'complete':
+        goal.done = true;
+        goal.completedAt = now;
+        break;
+      case 'reopen':
+        goal.done = false;
+        goal.completedAt = null;
+        break;
+      case 'delete':
+        delete this.state.goals[goalId];
+        this._bumpVersion();
+        return { ok: true, deleted: true, version: this.state.version };
+      default:
+        return { ok: false, error: `Unsupported goal action: ${action}` };
+    }
+
+    this._bumpVersion();
+    return { ok: true, goal: { ...goal }, version: this.state.version };
+  }
+
+  carryOverYesterdayGoals(now = Date.now()) {
+    const today = getLocalDateKey(now);
+    const yesterday = getPreviousDateKey(today);
+    const all = Object.values(this.state.goals || {});
+    const todayTexts = new Set(
+      all.filter((g) => g && g.date === today).map((g) => String(g.text || '').trim().toLowerCase())
+    );
+    const carried = [];
+    for (const g of all) {
+      if (!g || g.date !== yesterday || g.done) continue;
+      const key = String(g.text || '').trim().toLowerCase();
+      if (!key || todayTexts.has(key)) continue;
+      todayTexts.add(key);
+      const id = `goal_${crypto.randomBytes(6).toString('hex')}`;
+      const copy = {
+        id,
+        date: today,
+        text: g.text,
+        done: false,
+        completedAt: null,
+        linkedEmailId: g.linkedEmailId || null,
+        createdAt: now,
+      };
+      this.state.goals[id] = copy;
+      carried.push(copy);
+    }
+    if (carried.length > 0) {
+      this._bumpVersion();
+    }
+    return { ok: true, carriedCount: carried.length, goals: carried, version: this.state.version };
+  }
+
+  markGoalReminded(kind, channel = 'ui', now = Date.now()) {
+    if (!this.state.goalMeta) {
+      this.state.goalMeta = { lastRemindedAt: null, lastTeamsRemindedAt: null, eodSentDate: '', eodTeamsSentDate: '' };
+    }
+    const today = getLocalDateKey(now);
+    if (channel === 'teams') {
+      if (kind === 'eod') this.state.goalMeta.eodTeamsSentDate = today;
+      this.state.goalMeta.lastTeamsRemindedAt = now;
+    } else {
+      if (kind === 'eod') this.state.goalMeta.eodSentDate = today;
+      this.state.goalMeta.lastRemindedAt = now;
+    }
+    this._scheduleSave();
+    return true;
+  }
+
+  requestProfileFocus(profileId, emailId = null, now = Date.now()) {
+    const pid = String(profileId || '').trim();
+    if (!pid) return { ok: false, error: 'profileId is required' };
+    const email = emailId ? this.state.emails[emailId] : null;
+    const req = {
+      profileId: pid,
+      emailId: email ? email.id : (emailId || null),
+      convId: email ? email.convId : null,
+      subject: email ? email.subject : '',
+      requestedAt: now,
+    };
+    this.state.focusRequests[pid] = req;
+    this._scheduleSave();
+    return { ok: true, focusRequest: req };
+  }
+
+  consumeFocusRequest(profileId, now = Date.now()) {
+    const pid = String(profileId || '').trim();
+    if (!pid) return null;
+    const req = this.state.focusRequests[pid];
+    if (!req) return null;
+    delete this.state.focusRequests[pid];
+    this._scheduleSave();
+    if (now - (req.requestedAt || 0) > FOCUS_TTL_MS) {
+      return null;
+    }
+    return req;
+  }
+
+  hasPendingFocusRequest(profileId, now = Date.now()) {
+    const req = this.state.focusRequests[profileId];
+    if (!req) return false;
+    if (now - (req.requestedAt || 0) > FOCUS_TTL_MS) {
+      delete this.state.focusRequests[profileId];
+      return false;
+    }
+    return true;
+  }
+
+  getProfilesWithHealth(now = Date.now()) {
+    return Object.values(this.state.profiles)
+      .map((p) => {
+        const ageMs = now - (p.lastHeartbeatAt || 0);
+        let status = 'online';
+        if (ageMs > PROFILE_OFFLINE_MS) status = 'offline';
+        else if (ageMs > PROFILE_STALE_MS) status = 'stale';
+        return {
+          ...p,
+          status,
+          lastSeenAgoSec: Math.max(0, Math.floor(ageMs / 1000)),
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  getSnapshot(config, now = Date.now()) {
+    const allEmails = Object.values(this.state.emails);
+    const evaluated = evaluateReminders(allEmails, config, now);
+
+    const allUnread = allEmails
+      .filter((e) => e.status === 'active' && (!e.snoozedUntil || e.snoozedUntil <= now) && (!e.isNoise || e.boosted) && (e.unread || e.boosted))
+      .map((e) => ({
+        ...e,
+        waitingMinutes: Math.max(0, Math.floor((now - (e.firstSeenAt || now)) / 60000)),
+      }))
+      .sort((a, b) => (b.importanceScore || 0) - (a.importanceScore || 0) || (b.lastSeenAt || 0) - (a.lastSeenAt || 0));
+
+    const newArrivals = allEmails
+      .filter((e) =>
+        e.status === 'active' &&
+        (!e.snoozedUntil || e.snoozedUntil <= now) &&
+        (!e.isNoise || e.boosted) &&
+        !e.pendingLlmTriage &&
+        e.isNewArrival &&
+        !e.newArrivalAcked
+      )
+      .map((e) => ({
+        ...e,
+        isNewArrival: true,
+        waitingMinutes: Math.max(0, Math.floor((now - (e.firstSeenAt || now)) / 60000)),
+      }))
+      .sort((a, b) => (b.firstSeenAt || 0) - (a.firstSeenAt || 0));
+
+    // Also hold back urgent due reminders briefly while initial LLM triage runs
+    const readyDueReminders = evaluated.dueReminders.filter((e) => !e.pendingLlmTriage);
+
+    // Merge new arrivals into dueReminders (deduped by id) so both Edge notifications
+    // and the Windows desktop toast pop immediately for genuine work emails.
+    const dueById = new Map();
+    for (const item of readyDueReminders) {
+      dueById.set(item.id, item);
+    }
+    for (const arrival of newArrivals) {
+      if (dueById.has(arrival.id)) {
+        dueById.set(arrival.id, { ...dueById.get(arrival.id), isNewArrival: true });
+      } else {
+        dueById.set(arrival.id, arrival);
+      }
+    }
+    const mergedDueReminders = Array.from(dueById.values());
+    const { todayGoals, scorecard } = computeGoalScorecard(this.state, evaluated.needsReplyList, now);
+    const dueGoalReminder = evaluateGoalReminder(this.state.goalMeta, scorecard, config, now, 'ui');
+
+    return {
+      version: this.state.version,
+      generatedAt: now,
+      profiles: this.getProfilesWithHealth(now),
+      emails: evaluated.needsReplyList,
+      allUnread,
+      snoozed: evaluated.snoozedList,
+      filtered: evaluated.filteredList,
+      newArrivals,
+      dueReminders: mergedDueReminders,
+      goals: todayGoals,
+      goalScorecard: scorecard,
+      dueGoalReminder,
+      counts: {
+        ...evaluated.counts,
+        newArrivals: newArrivals.length,
+        due: mergedDueReminders.length,
+        goalsTotal: scorecard.goalsTotal,
+        goalsDone: scorecard.goalsDone,
+        goalsPending: scorecard.goalsPending,
+      },
+    };
+  }
+}
+
+module.exports = {
+  MailPulseStore,
+  computeContentFingerprint,
+  computeThreadFingerprint,
+};

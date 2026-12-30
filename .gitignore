@@ -1,0 +1,10 @@
+bridge/data/
+*.log
+*.tmp
+.env
+.env.*
+__pycache__/
+*.py[cod]
+node_modules/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,197 @@
+(function () {
+  'use strict';
+
+  const hostLower = (window.location.hostname || '').toLowerCase();
+  if (hostLower.endsWith('.mcas.ms')) {
+    const titleLower = (document.title || '').toLowerCase();
+    if (!hostLower.includes('outlook') && !titleLower.includes('outlook')) {
+      return;
+    }
+  }
+
+  if (window.__mailpulseWatcherActive) return;
+  window.__mailpulseWatcherActive = true;
+
+  const C = globalThis.MailPulseConstants;
+  const P = globalThis.MailPulseParser;
+  if (!C || !P) {
+    window.__mailpulseWatcherActive = false;
+    return;
+  }
+
+  const DEBOUNCE_MS = 1500;
+  const PERIODIC_MS = 20000;
+  const MAX_ROWS = 40;
+
+  let observer = null;
+  let periodicTimer = null;
+  let debounceTimer = null;
+  let stopped = false;
+  let lastPayloadSig = '';
+  let lastHeartbeatAt = 0;
+
+  function isContextInvalidated(err) {
+    const msg = String(err?.message || err || '');
+    return msg.includes('Extension context invalidated') || msg.includes('context invalidated');
+  }
+
+  function cleanup() {
+    stopped = true;
+    window.__mailpulseWatcherActive = false;
+    if (observer) {
+      try { observer.disconnect(); } catch {}
+      observer = null;
+    }
+    if (periodicTimer) {
+      clearInterval(periodicTimer);
+      periodicTimer = null;
+    }
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+  }
+
+  function safeSendMessage(message) {
+    if (stopped) return;
+    try {
+      if (!chrome?.runtime?.id) {
+        cleanup();
+        return;
+      }
+      chrome.runtime.sendMessage(message, (response) => {
+        if (chrome.runtime.lastError) {
+          if (isContextInvalidated(chrome.runtime.lastError.message)) {
+            cleanup();
+          }
+          return;
+        }
+        if (response && response.focusEmail) {
+          focusEmailInDom(response.focusEmail);
+        }
+      });
+    } catch (err) {
+      if (isContextInvalidated(err)) {
+        cleanup();
+      }
+    }
+  }
+
+  function focusEmailInDom(convId) {
+    if (!convId) return false;
+    const rows = document.querySelectorAll('[data-convid]');
+    for (const row of rows) {
+      if (row.getAttribute('data-convid') === convId) {
+        try {
+          row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          row.click();
+          const prevOutline = row.style.outline;
+          row.style.outline = '2px solid #6366f1';
+          setTimeout(() => {
+            row.style.outline = prevOutline;
+          }, 2200);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
+  function scanAndSend(force = false) {
+    if (stopped || !document.body) return;
+    const now = Date.now();
+    const folderInfo = P.detectActiveFolder(document);
+    const accountInfo = P.detectAccountInfo(document);
+    const messages = folderInfo.isInboxLike ? P.extractMessagesFromDocument(document, MAX_ROWS) : [];
+    const readingPane = folderInfo.isInboxLike ? P.extractReadingPane(document) : null;
+
+    // Lightweight signature to avoid spamming identical DOM scans every 1.5s
+    const sig = [
+      folderInfo.folderName,
+      folderInfo.isInboxLike ? '1' : '0',
+      accountInfo.accountEmail,
+      readingPane ? `${readingPane.convId}:${readingPane.bodyExcerpt.length}` : '',
+      messages.map((m) => `${m.convId}:${m.unread ? 1 : 0}${m.flagged ? 1 : 0}${m.replied ? 1 : 0}${m.highImportance ? 1 : 0}${m.timeText}`).join('|'),
+    ].join('||');
+
+    if (!force && sig === lastPayloadSig && (now - lastHeartbeatAt) < PERIODIC_MS) {
+      return;
+    }
+
+    lastPayloadSig = sig;
+    lastHeartbeatAt = now;
+
+    safeSendMessage({
+      type: C.MSG.OUTLOOK_BATCH,
+      payload: {
+        host: window.location.hostname,
+        url: window.location.href,
+        folder: folderInfo.folderName,
+        watchingInbox: folderInfo.isInboxLike,
+        accountEmail: accountInfo.accountEmail,
+        accountName: accountInfo.accountName,
+        messages,
+        readingPane,
+        scannedAt: now,
+      },
+    });
+  }
+
+  function scheduleDebouncedScan() {
+    if (stopped) return;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      scanAndSend(false);
+    }, DEBOUNCE_MS);
+  }
+
+  function start() {
+    if (!document.body) {
+      window.addEventListener('DOMContentLoaded', start, { once: true });
+      return;
+    }
+
+    // Initial scan quickly after load or programmatic injection, then again as SPA settles
+    setTimeout(() => scanAndSend(true), 800);
+    setTimeout(() => scanAndSend(false), 2500);
+    setTimeout(() => scanAndSend(false), 6000);
+
+    observer = new MutationObserver(() => {
+      scheduleDebouncedScan();
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-label', 'aria-selected', 'data-is-unread'],
+    });
+
+    periodicTimer = setInterval(() => {
+      scanAndSend(false);
+    }, PERIODIC_MS);
+
+    try {
+      chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+        if (!message || !message.type) return false;
+        if (message.type === C.MSG.TRIGGER_SCAN) {
+          scanAndSend(true);
+          sendResponse({ ok: true });
+          return false;
+        }
+        if (message.type === C.MSG.FOCUS_EMAIL) {
+          const ok = focusEmailInDom(message.convId);
+          sendResponse({ ok });
+          return false;
+        }
+        return false;
+      });
+    } catch (err) {
+      if (isContextInvalidated(err)) cleanup();
+    }
+  }
+
+  start();
+})();

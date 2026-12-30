@@ -1,0 +1,312 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  detectActiveFolder,
+  detectAccountInfo,
+  extractMessagesFromDocument,
+  extractReadingPane,
+} = require('../extension/content/outlook-parser');
+
+// Minimal DOM mock implementing tagName, nodeType, attributes, childNodes, querySelector(All), textContent, innerText
+function el(tag, attrs = {}, children = []) {
+  const node = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    attrs: { ...attrs },
+    childNodes: [],
+    parentElement: null,
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+    },
+    matches(sel) {
+      return sel.split(',').map((s) => s.trim()).some((simple) => {
+        let rest = simple;
+        const tagMatch = rest.match(/^([a-z0-9]+)/i);
+        if (tagMatch) {
+          if (this.tagName !== tagMatch[1].toUpperCase()) return false;
+          rest = rest.slice(tagMatch[1].length);
+        }
+        const attrRe = /\[([a-zA-Z0-9_-]+)(?:([*$^]?=)"([^"]*)"(?:\s*([iI]))?)?\]/g;
+        let m;
+        let consumed = '';
+        while ((m = attrRe.exec(rest)) !== null) {
+          consumed += m[0];
+          const [, attrName, op, val, flag] = m;
+          const actual = this.getAttribute(attrName);
+          if (actual === null) return false;
+          if (!op) continue;
+          const a = flag ? actual.toLowerCase() : actual;
+          const b = flag ? val.toLowerCase() : val;
+          if (op === '=' && a !== b) return false;
+          if (op === '*=' && !a.includes(b)) return false;
+        }
+        return consumed.length === rest.length;
+      });
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur && cur.nodeType === 1) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    get textContent() {
+      return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join('');
+    },
+    get innerText() {
+      return this.textContent;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    querySelectorAll(sel) {
+      const results = [];
+      const selectors = sel.split(',').map((s) => s.trim());
+      function matchesSimple(n, simple) {
+        if (!n || n.nodeType !== 1) return false;
+        // Handle descendant combinators by matching last segment and checking ancestors inside this search
+        let rest = simple;
+        const tagMatch = rest.match(/^([a-z0-9]+)/i);
+        if (tagMatch) {
+          if (n.tagName !== tagMatch[1].toUpperCase()) return false;
+          rest = rest.slice(tagMatch[1].length);
+        }
+        const idMatch = rest.match(/^#([a-zA-Z0-9_-]+)/);
+        if (idMatch) {
+          if (n.getAttribute('id') !== idMatch[1]) return false;
+          rest = rest.slice(idMatch[0].length);
+        }
+        const attrRe = /\[([a-zA-Z0-9_-]+)(?:([*$^]?=)"([^"]*)"(?:\s*([iI]))?)?\]/g;
+        let m;
+        let consumed = '';
+        while ((m = attrRe.exec(rest)) !== null) {
+          consumed += m[0];
+          const [, attrName, op, val, flag] = m;
+          const actual = n.getAttribute(attrName);
+          if (actual === null) return false;
+          if (!op) continue;
+          const a = flag ? actual.toLowerCase() : actual;
+          const b = flag ? val.toLowerCase() : val;
+          if (op === '=' && a !== b) return false;
+          if (op === '*=' && !a.includes(b)) return false;
+          if (op === '^=' && !a.startsWith(b)) return false;
+          if (op === '$=' && !a.endsWith(b)) return false;
+        }
+        return consumed.length === rest.length;
+      }
+      function matchesCompound(n, ancestors, compound) {
+        const parts = compound.match(/(?:[^\s[\]]+|\[[^\]]*\])+/g) || [];
+        if (parts.length === 0) return false;
+        if (!matchesSimple(n, parts[parts.length - 1])) return false;
+        let ancIdx = ancestors.length - 1;
+        for (let i = parts.length - 2; i >= 0; i--) {
+          let found = false;
+          while (ancIdx >= 0) {
+            if (matchesSimple(ancestors[ancIdx], parts[i])) {
+              found = true;
+              ancIdx -= 1;
+              break;
+            }
+            ancIdx -= 1;
+          }
+          if (!found) return false;
+        }
+        return true;
+      }
+      function walk(curr, ancestors) {
+        for (const child of curr.childNodes) {
+          if (child.nodeType !== 1) continue;
+          if (selectors.some((s) => matchesCompound(child, ancestors, s))) {
+            results.push(child);
+          }
+          walk(child, [...ancestors, child]);
+        }
+      }
+      walk(this, []);
+      return results;
+    },
+  };
+  for (const ch of children) {
+    if (typeof ch === 'string') node.childNodes.push({ nodeType: 3, nodeValue: ch, textContent: ch });
+    else if (ch) {
+      ch.parentElement = node;
+      node.childNodes.push(ch);
+    }
+  }
+  return node;
+}
+
+function makeDoc(title, bodyChildren) {
+  const body = el('body', {}, bodyChildren);
+  return {
+    title,
+    body,
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+  };
+}
+
+test('extracts Outlook M365 rows while skipping hover action buttons and checkboxes', () => {
+  const doc = makeDoc('Mail - Inbox - user@company.com - Outlook', [
+    el('div', { id: 'O365_MainLink_Me', 'aria-label': 'Account manager for Ramu K (ramu@company.com)' }),
+    el('div', { role: 'treeitem', 'aria-selected': 'true', 'aria-label': 'Inbox 14 unread' }),
+    el('div', {
+      'data-convid': 'AAQkAGI2TG93AAA=',
+      'aria-selected': 'true',
+      'aria-label': 'Unread Flagged High importance Jane Doe Deployment approval needed 10:42 AM Could you approve the release?',
+    }, [
+      el('div', { role: 'checkbox', 'aria-label': 'Select a conversation' }),
+      el('div', { 'aria-hidden': 'true' }, ['JD']),
+      el('span', { title: 'jane@client.com' }, ['Jane Doe']),
+      el('span', {}, ['Deployment approval needed']),
+      el('span', {}, ['10:42 AM']),
+      el('span', {}, ['Could you approve the release?']),
+      el('button', {}, ['Delete']),
+      el('button', {}, ['Flag']),
+      el('button', {}, ['Archive']),
+      el('div', { role: 'button' }, ['Mark as read']),
+    ]),
+    el('div', { 'aria-label': 'Reading Pane' }, [
+      el('div', { role: 'heading', 'aria-level': '2' }, ['Deployment approval needed']),
+      el('div', { 'aria-label': 'Message body', role: 'document' }, [
+        'Hi Ramu, could you please approve the production release before 5 PM today? QA passed all regression checks.',
+      ]),
+    ]),
+  ]);
+
+  const folder = detectActiveFolder(doc);
+  assert.equal(folder.isInboxLike, true);
+  assert.equal(folder.folderName, 'Inbox');
+
+  const account = detectAccountInfo(doc);
+  assert.equal(account.accountEmail, 'ramu@company.com');
+  assert.equal(account.accountName, 'Ramu K');
+
+  const msgs = extractMessagesFromDocument(doc);
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].convId, 'AAQkAGI2TG93AAA=');
+  assert.equal(msgs[0].sender, 'Jane Doe');
+  assert.equal(msgs[0].senderEmail, 'jane@client.com');
+  assert.equal(msgs[0].subject, 'Deployment approval needed');
+  assert.equal(msgs[0].timeText, '10:42 AM');
+  assert.equal(msgs[0].preview, 'Could you approve the release?');
+  assert.ok(!msgs[0].preview.includes('Delete'), 'must ignore button text');
+  assert.ok(!msgs[0].preview.includes('Mark as read'), 'must ignore role=button text');
+  assert.equal(msgs[0].unread, true);
+  assert.equal(msgs[0].flagged, true);
+  assert.equal(msgs[0].highImportance, true);
+
+  const pane = extractReadingPane(doc);
+  assert.ok(pane);
+  assert.equal(pane.convId, 'AAQkAGI2TG93AAA=');
+  assert.ok(pane.bodyExcerpt.includes('approve the production release'));
+});
+
+test('falls back to role=listbox role=option for outlook.live.com style rows', () => {
+  const doc = makeDoc('Mail - me@outlook.com - Outlook', [
+    el('div', { role: 'listbox' }, [
+      el('div', { role: 'option', 'aria-label': 'Unread Mark Evans Invoice reminder Yesterday Please confirm receipt' }, [
+        el('span', {}, ['Mark Evans']),
+        el('span', {}, ['Invoice reminder']),
+        el('span', {}, ['Yesterday']),
+        el('span', {}, ['Please confirm receipt']),
+      ]),
+    ]),
+  ]);
+
+  const msgs = extractMessagesFromDocument(doc);
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].sender, 'Mark Evans');
+  assert.equal(msgs[0].subject, 'Invoice reminder');
+  assert.equal(msgs[0].timeText, 'Yesterday');
+  assert.equal(msgs[0].unread, true);
+  assert.ok(msgs[0].convId.startsWith('fp_'));
+});
+
+test('detects non-Inbox folders so Sent/Junk/Deleted are not ingested', () => {
+  for (const name of ['Sent Items 2', 'Junk Email', 'Deleted Items', 'Drafts', 'Archive']) {
+    const doc = makeDoc(`Mail - ${name} - Outlook`, [
+      el('div', { role: 'treeitem', 'aria-selected': 'true', 'aria-label': name }),
+    ]);
+    const folder = detectActiveFolder(doc);
+    assert.equal(folder.isInboxLike, false, `Expected ${name} to be non-inbox`);
+  }
+});
+
+test('handles nested role=option/data-convid and distinguishes Mark as unread vs Mark as read buttons', () => {
+  const doc = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { role: 'listbox' }, [
+      // 1. Read email whose hover button says "Mark as unread" MUST be unread: false
+      el('div', { role: 'option', 'aria-label': 'Alice Smith Weekly notes 9:00 AM Here are the notes' }, [
+        el('div', { 'data-convid': 'conv-read' }, [
+          el('span', {}, ['Alice Smith']),
+          el('span', {}, ['Weekly notes']),
+          el('span', {}, ['9:00 AM']),
+          el('span', {}, ['Here are the notes']),
+          el('button', { 'aria-label': 'Mark as unread' }, []),
+        ]),
+      ]),
+      // 2. Unread email with no "Unread" aria-label, only hover button "Mark as read" -> unread: true
+      el('div', { role: 'option', 'aria-label': 'Bob Jones New update 9:15 AM Just checking in' }, [
+        el('div', { 'data-convid': 'conv-unread-btn' }, [
+          el('span', {}, ['Bob Jones']),
+          el('span', {}, ['New update']),
+          el('span', {}, ['9:15 AM']),
+          el('span', {}, ['Just checking in']),
+          el('button', { 'aria-label': 'Mark as read' }, []),
+        ]),
+      ]),
+      // 3. Unread email where "Unread" is on outer role=option wrapping data-convid
+      el('div', { role: 'option', 'aria-label': 'Unread Carol Lee Test email 9:30 AM Hello there' }, [
+        el('div', { 'data-convid': 'conv-outer-aria' }, [
+          el('span', {}, ['Carol Lee']),
+          el('span', {}, ['Test email']),
+          el('span', {}, ['9:30 AM']),
+          el('span', {}, ['Hello there']),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const msgs = extractMessagesFromDocument(doc);
+  assert.equal(msgs.length, 3);
+  const byId = Object.fromEntries(msgs.map((m) => [m.convId, m]));
+  assert.equal(byId['conv-read'].unread, false, 'Mark as unread button must NOT mark email unread');
+  assert.equal(byId['conv-unread-btn'].unread, true, 'Mark as read button MUST mark email unread');
+  assert.equal(byId['conv-outer-aria'].unread, true, 'Unread on outer option MUST mark email unread');
+});
+
+test('extracts Outlook category chips and skips nested attachment pills', () => {
+  const doc = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { role: 'listbox' }, [
+      el('div', { role: 'option', 'aria-label': 'Unread Promotions Read Assistant; Manoj Kumar via Read AI Meeting report' }, [
+        el('div', { 'data-convid': 'conv-cat' }, [
+          el('span', {}, ['Promotions']),
+          el('span', {}, ['Read Assistant; Manoj Kumar via Read AI']),
+          el('span', {}, ['Meeting report']),
+          el('span', {}, ['10:00 AM']),
+          el('span', {}, ['View your meeting report now']),
+          // Nested attachment pill inside the row that used to leak as a fake email
+          el('div', { role: 'option' }, [
+            el('span', {}, ['Datasheet_GM-1100.pdf']),
+            el('span', {}, ['3 MB']),
+          ]),
+        ]),
+      ]),
+      // Standalone fake attachment pill fallback check
+      el('div', { role: 'option' }, [
+        el('span', {}, ['Datasheet_GM-1100.pdf']),
+        el('span', {}, ['3 MB']),
+      ]),
+    ]),
+  ]);
+
+  const msgs = extractMessagesFromDocument(doc);
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].sender, 'Read Assistant; Manoj Kumar via Read AI');
+  assert.equal(msgs[0].subject, 'Meeting report');
+  assert.ok(msgs[0].categories.includes('Promotions'));
+});

@@ -1,0 +1,389 @@
+'use strict';
+
+const { getIntervalMinutes } = require('./reminder-engine');
+
+function isValidWebhookUrl(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function shouldNotifyTeams(email, config = {}, now = Date.now()) {
+  const teams = config?.teams || {};
+  if (!teams.enabled || !teams.webhookUrl) {
+    return { send: false, reason: 'disabled' };
+  }
+  if (!email || email.status !== 'active') {
+    return { send: false, reason: 'inactive' };
+  }
+  if (email.isNoise && !email.boosted) {
+    return { send: false, reason: 'noise' };
+  }
+  if (email.pendingLlmTriage) {
+    return { send: false, reason: 'pending_llm' };
+  }
+  if (email.replied) {
+    return { send: false, reason: 'replied' };
+  }
+  if (email.snoozedUntil && email.snoozedUntil > now) {
+    return { send: false, reason: 'snoozed' };
+  }
+
+  const minPriority = teams.minPriority || 'needs_reply';
+  let matchesPriority = false;
+  if (minPriority === 'critical') {
+    matchesPriority = Boolean(email.priority === 'critical' || email.boosted);
+  } else if (minPriority === 'all_work') {
+    matchesPriority = Boolean(!email.isNoise || email.boosted);
+  } else {
+    // 'needs_reply' (default): urgent, high, flagged, boosted, or needsReply
+    matchesPriority = Boolean(
+      email.needsReply ||
+      email.priority === 'critical' ||
+      email.priority === 'high' ||
+      email.flagged ||
+      email.boosted
+    );
+  }
+
+  if (!matchesPriority) {
+    return { send: false, reason: 'below_threshold' };
+  }
+
+  // Prevent flooding Teams with historical emails that existed before Teams alerts were enabled
+  const isHistorical = Boolean(
+    !email.isNewArrival &&
+    teams.enabledAt &&
+    (email.firstSeenAt || 0) < teams.enabledAt
+  );
+  if (isHistorical && !(teams.repeatReminders && email.teamsNotifiedAt)) {
+    return { send: false, reason: 'historical' };
+  }
+
+  const threadFp = String(email.threadFingerprint || '');
+  const neverNotifiedForThread = !email.teamsNotifiedAt || (threadFp && email.teamsNotifiedFingerprint !== threadFp);
+  if (neverNotifiedForThread) {
+    return { send: true, isReminder: false };
+  }
+
+  if (teams.repeatReminders) {
+    const intervalMin = getIntervalMinutes(email.priority, email.boosted, config);
+    const intervalMs = intervalMin * 60000;
+    if (now - email.teamsNotifiedAt >= intervalMs) {
+      return { send: true, isReminder: true };
+    }
+  }
+
+  return { send: false, reason: 'already_notified' };
+}
+
+function buildHeaderMeta(email, options = {}) {
+  const isReminder = Boolean(options.isReminder);
+  const prio = String(email.priority || 'normal');
+  if (isReminder) {
+    return {
+      label: prio === 'critical' ? 'REMINDER · URGENT' : 'REMINDER · NEEDS REPLY',
+      color: prio === 'critical' ? 'Attention' : 'Warning',
+    };
+  }
+  if (prio === 'critical') return { label: 'URGENT EMAIL', color: 'Attention' };
+  if (email.needsReply || prio === 'high' || email.flagged) return { label: 'NEEDS REPLY', color: 'Warning' };
+  return { label: 'NEW WORK EMAIL', color: 'Accent' };
+}
+
+function buildTeamsPayload(email, payloadFormat = 'adaptive_card', options = {}) {
+  const header = buildHeaderMeta(email, options);
+  const account = String(email.profileName || email.accountEmail || 'Outlook').trim();
+  const sender = String(email.sender || 'Unknown sender').trim();
+  const senderEmail = String(email.senderEmail || '').trim();
+  const fromLine = senderEmail && !sender.toLowerCase().includes(senderEmail.toLowerCase())
+    ? `${sender} <${senderEmail}>`
+    : sender;
+  const subject = String(email.subject || '(No subject)').trim();
+  const summary = String(email.summary || email.preview || '').trim();
+  const actionTag = String(email.actionTag || (email.needsReply ? 'Reply requested' : 'FYI')).trim();
+
+  if (payloadFormat === 'simple_json') {
+    const text = `[${header.label}] ${account} · ${sender}\n${subject}\n${summary}`.trim();
+    return {
+      title: `${header.label} — ${account}`,
+      account,
+      sender,
+      senderEmail,
+      subject,
+      summary,
+      actionTag,
+      priority: email.priority || 'normal',
+      needsReply: Boolean(email.needsReply),
+      isReminder: Boolean(options.isReminder),
+      text,
+    };
+  }
+
+  const facts = [
+    { title: 'Account', value: account },
+    { title: 'From', value: fromLine },
+    { title: 'Subject', value: subject },
+    { title: 'Action', value: actionTag },
+  ];
+
+  const body = [
+    {
+      type: 'TextBlock',
+      text: `${header.label}  ·  ${account}`,
+      weight: 'Bolder',
+      size: 'Medium',
+      color: header.color,
+      wrap: true,
+    },
+    {
+      type: 'FactSet',
+      facts,
+      spacing: 'Small',
+    },
+  ];
+
+  if (summary) {
+    body.push({
+      type: 'TextBlock',
+      text: summary,
+      wrap: true,
+      spacing: 'Small',
+    });
+  }
+
+  const srcNote = email.summarySource && email.summarySource !== 'local'
+    ? `Summary by ${email.summarySource}`
+    : 'Local summary';
+  body.push({
+    type: 'TextBlock',
+    text: `MailPulse · ${srcNote}`,
+    isSubtle: true,
+    size: 'Small',
+    spacing: 'Medium',
+    wrap: true,
+  });
+
+  return {
+    type: 'message',
+    attachments: [
+      {
+        contentType: 'application/vnd.microsoft.card.adaptive',
+        contentUrl: null,
+        content: {
+          $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+          type: 'AdaptiveCard',
+          version: '1.4',
+          msteams: { width: 'Full' },
+          body,
+        },
+      },
+    ],
+  };
+}
+
+async function sendTeamsNotification(email, config = {}, fetchImpl = globalThis.fetch, options = {}) {
+  const teams = config?.teams || {};
+  const webhookUrl = String(teams.webhookUrl || '').trim();
+  if (!isValidWebhookUrl(webhookUrl)) {
+    return { ok: false, status: 0, error: 'Teams webhook URL must be a valid https:// URL.' };
+  }
+  if (typeof fetchImpl !== 'function') {
+    return { ok: false, status: 0, error: 'fetch is unavailable' };
+  }
+
+  const payloadFormat = teams.payloadFormat || 'adaptive_card';
+  const payload = buildTeamsPayload(email, payloadFormat, options);
+  const timeoutMs = options.timeoutMs || 10000;
+  const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined;
+
+  try {
+    const resp = await fetchImpl(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    // Power Automate / Teams Workflows commonly return 202 Accepted with an empty body
+    if (resp.ok) {
+      return { ok: true, status: resp.status };
+    }
+    let detail = '';
+    try {
+      const txt = await resp.text();
+      if (txt) detail = `: ${txt.slice(0, 140)}`;
+    } catch {
+      // Ignore body read error
+    }
+    return { ok: false, status: resp.status, error: `Teams HTTP ${resp.status}${detail}` };
+  } catch (err) {
+    return { ok: false, status: 0, error: err?.message || String(err) };
+  }
+}
+
+function buildGoalRecapPayload(scorecard, goals = [], pendingEmails = [], payloadFormat = 'adaptive_card', options = {}) {
+  const kind = options.kind === 'eod' ? 'eod' : 'checkin';
+  const allAchieved = Boolean(scorecard?.allAchieved);
+  const title = kind === 'eod'
+    ? (allAchieved ? 'END-OF-DAY RECAP · ALL ACHIEVED' : 'END-OF-DAY RECAP')
+    : 'DAILY GOALS CHECK-IN';
+  const color = allAchieved ? 'Good' : (kind === 'eod' ? 'Warning' : 'Accent');
+  const dateStr = String(scorecard?.date || '');
+  const goalsSummary = scorecard?.goalsTotal > 0
+    ? `${scorecard.goalsDone} / ${scorecard.goalsTotal} (${scorecard.goalsPct}%)`
+    : 'No goals set yet';
+  const repliesSummary = `${scorecard?.repliedToday || 0} replied today · ${scorecard?.pendingReplies || 0} pending`;
+
+  const goalLines = (Array.isArray(goals) ? goals : []).slice(0, 12).map(
+    (g) => `${g.done ? '✅' : '⬜'} ${String(g.text || '').trim()}`
+  );
+  const pendingLines = (Array.isArray(pendingEmails) ? pendingEmails : []).slice(0, 3).map(
+    (e) => `• [${e.profileName || 'Outlook'}] ${e.sender}: ${e.subject}`
+  );
+
+  if (payloadFormat === 'simple_json') {
+    const parts = [
+      `[${title}] ${dateStr}`,
+      `Goals: ${goalsSummary}`,
+      `Replies: ${repliesSummary}`,
+    ];
+    if (goalLines.length > 0) parts.push('', 'Today’s Goals:', ...goalLines);
+    if (pendingLines.length > 0) parts.push('', 'Still waiting on reply:', ...pendingLines);
+    return {
+      title,
+      kind,
+      date: dateStr,
+      goalsDone: scorecard?.goalsDone || 0,
+      goalsTotal: scorecard?.goalsTotal || 0,
+      repliedToday: scorecard?.repliedToday || 0,
+      pendingReplies: scorecard?.pendingReplies || 0,
+      allAchieved,
+      goals: (Array.isArray(goals) ? goals : []).map((g) => ({ text: g.text, done: Boolean(g.done) })),
+      pendingEmails: (Array.isArray(pendingEmails) ? pendingEmails : []).slice(0, 3).map((e) => ({
+        profileName: e.profileName,
+        sender: e.sender,
+        subject: e.subject,
+      })),
+      text: parts.join('\n'),
+    };
+  }
+
+  const body = [
+    {
+      type: 'TextBlock',
+      text: title,
+      weight: 'Bolder',
+      size: 'Medium',
+      color,
+      wrap: true,
+    },
+    {
+      type: 'FactSet',
+      spacing: 'Small',
+      facts: [
+        { title: 'Date', value: dateStr || 'Today' },
+        { title: 'Goals', value: goalsSummary },
+        { title: 'Replies', value: repliesSummary },
+      ],
+    },
+  ];
+
+  if (goalLines.length > 0) {
+    body.push({
+      type: 'TextBlock',
+      text: `**Today’s Goals**\n${goalLines.join('\n')}`,
+      wrap: true,
+      spacing: 'Small',
+    });
+  }
+
+  if (pendingLines.length > 0) {
+    body.push({
+      type: 'TextBlock',
+      text: `**Still Waiting on Reply**\n${pendingLines.join('\n')}`,
+      wrap: true,
+      spacing: 'Small',
+    });
+  }
+
+  body.push({
+    type: 'TextBlock',
+    text: 'MailPulse Daily Tracker',
+    isSubtle: true,
+    size: 'Small',
+    spacing: 'Medium',
+    wrap: true,
+  });
+
+  return {
+    type: 'message',
+    attachments: [
+      {
+        contentType: 'application/vnd.microsoft.card.adaptive',
+        contentUrl: null,
+        content: {
+          $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+          type: 'AdaptiveCard',
+          version: '1.4',
+          msteams: { width: 'Full' },
+          body,
+        },
+      },
+    ],
+  };
+}
+
+async function sendTeamsGoalRecap(scorecard, goals, pendingEmails, config = {}, fetchImpl = globalThis.fetch, options = {}) {
+  const teams = config?.teams || {};
+  const webhookUrl = String(teams.webhookUrl || '').trim();
+  if (!isValidWebhookUrl(webhookUrl)) {
+    return { ok: false, status: 0, error: 'Teams webhook URL must be a valid https:// URL.' };
+  }
+  if (typeof fetchImpl !== 'function') {
+    return { ok: false, status: 0, error: 'fetch is unavailable' };
+  }
+
+  const payload = buildGoalRecapPayload(scorecard, goals, pendingEmails, teams.payloadFormat || 'adaptive_card', options);
+  const timeoutMs = options.timeoutMs || 10000;
+  const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined;
+
+  try {
+    const resp = await fetchImpl(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (resp.ok) {
+      return { ok: true, status: resp.status };
+    }
+    let detail = '';
+    try {
+      const txt = await resp.text();
+      if (txt) detail = `: ${txt.slice(0, 140)}`;
+    } catch {
+      // Ignore body read error
+    }
+    return { ok: false, status: resp.status, error: `Teams HTTP ${resp.status}${detail}` };
+  } catch (err) {
+    return { ok: false, status: 0, error: err?.message || String(err) };
+  }
+}
+
+module.exports = {
+  isValidWebhookUrl,
+  shouldNotifyTeams,
+  buildTeamsPayload,
+  sendTeamsNotification,
+  buildGoalRecapPayload,
+  sendTeamsGoalRecap,
+};

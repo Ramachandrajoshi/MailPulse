@@ -1,0 +1,707 @@
+'use strict';
+
+const TRIAGE_VERSION = 2;
+
+const BUILTIN_URGENT_KEYWORDS = [
+  'urgent',
+  'asap',
+  'eod',
+  'end of day',
+  'deadline',
+  'action required',
+  'please respond',
+  'please confirm',
+  'blocker',
+  'blocked',
+  'outage',
+  'incident',
+  'escalation',
+  'escalated',
+  'approval',
+  'approve',
+  'sign off',
+  'waiting on',
+  'follow up',
+  'reminder',
+  'sev1',
+  'sev 1',
+  'p0',
+  'p1',
+  'critical',
+  'overdue',
+  'immediately',
+  'time sensitive',
+];
+
+const ASK_PHRASES = [
+  'could you',
+  'can you',
+  'would you',
+  'let me know',
+  'please share',
+  'please review',
+  'please provide',
+  'please send',
+  'please check',
+  'please update',
+  'please confirm',
+  'please approve',
+  'need your',
+  'your thoughts',
+  'thoughts?',
+  'confirm',
+  'reply',
+  'feedback',
+  'when can you',
+  'are you available',
+  'any update',
+];
+
+const AUTOMATED_PATTERNS = [
+  'noreply',
+  'no-reply',
+  'donotreply',
+  'do-not-reply',
+  'promo.',
+  'promotions@',
+  'marketing@',
+  'newsletter',
+  'news@',
+  'digest@',
+  'updates@',
+  'notifications@',
+  'notification@',
+  'unsubscribe',
+  'view in browser',
+  'manage preferences',
+  'opt out',
+  'limited time',
+  'register now',
+  '% off',
+  'webinar',
+  'automated message',
+  'auto-generated',
+  'mailer-daemon',
+  'postmaster@',
+];
+
+const NOISE_CATEGORIES = new Set([
+  'promotions',
+  'social',
+  'newsletters',
+  'newsletter',
+  'forums',
+  'advertising',
+  'marketing',
+]);
+
+const TEAMS_SHAREPOINT_PATTERNS = [
+  'teams.mail.microsoft',
+  'in teams',
+  'sent a message',
+  'missed activity',
+  'sharepointonline.com',
+  'recording has expired',
+  'shared a file with you',
+  'yammer.com',
+  'viva@',
+];
+
+const MEETING_BOT_PATTERNS = [
+  'read ai',
+  'via read ai',
+  'read assistant',
+  'read.ai',
+  'otter.ai',
+  'fireflies.ai',
+  'fathom.video',
+  'gong.io',
+  'meeting report',
+  'meeting recap',
+  'meeting summary',
+  'ai companion summary',
+];
+
+const SYSTEM_SECURITY_PATTERNS = [
+  'quarantine@',
+  'messaging.microsoft.com',
+  'messages in quarantine',
+  'microsoft 365 security',
+  'mailer-daemon',
+  'postmaster@',
+  'calendar-notification',
+];
+
+const AUTOMATED_SUBJECT_PREFIX_RE = /^(accepted|declined|tentative|canceled|cancelled|reminder|out of office|automatic reply)\s*:/i;
+
+const WORK_SIGNAL_KEYWORDS = [
+  'proposal',
+  'rfp',
+  'rfq',
+  'opportunity',
+  'architecture',
+  'solution',
+  'poc',
+  'demo',
+  'customer',
+  'client',
+  'deployment',
+  'production',
+  'access',
+  'query',
+  'review',
+  'sow',
+  'estimate',
+  'sizing',
+  'design',
+  'migration',
+  'security review',
+];
+
+function detectNoise(email, config = {}) {
+  const sender = cleanWhitespace(email.sender);
+  const senderEmail = cleanWhitespace(email.senderEmail).toLowerCase();
+  const subject = cleanWhitespace(email.subject);
+  const preview = cleanWhitespace(email.preview);
+  const bodyExcerpt = cleanWhitespace(email.bodyExcerpt);
+  const lowerSender = `${sender} ${senderEmail}`.toLowerCase();
+  const lowerSubj = subject.toLowerCase();
+  const combined = `${lowerSender} ${lowerSubj} ${preview.toLowerCase()} ${bodyExcerpt.toLowerCase()}`;
+
+  // User overrides always win: VIP, Flagged, or Boosted/Pinned
+  const vipSenders = Array.isArray(config.vipSenders) ? config.vipSenders : [];
+  const isVip = vipSenders.some((v) => v && lowerSender.includes(String(v).toLowerCase().trim()));
+  if (isVip || email.flagged || email.boosted) {
+    return { isNoise: false, reason: '' };
+  }
+
+  // 1. Explicitly muted senders
+  const ignoredSenders = Array.isArray(config.ignoredSenders) ? config.ignoredSenders : [];
+  const matchedIgnored = ignoredSenders.find((v) => v && lowerSender.includes(String(v).toLowerCase().trim()));
+  if (matchedIgnored) {
+    return { isNoise: true, reason: `Muted sender (${matchedIgnored})` };
+  }
+
+  // 2. Outlook category tags (Promotions, Social, Newsletters, etc.)
+  const categories = Array.isArray(email.categories) ? email.categories : [];
+  const noiseCat = categories.find((c) => NOISE_CATEGORIES.has(String(c || '').toLowerCase().trim()));
+  if (noiseCat) {
+    return { isNoise: true, reason: `Outlook category: ${noiseCat}` };
+  }
+
+  // 3. Teams / SharePoint / Viva notifications
+  if (TEAMS_SHAREPOINT_PATTERNS.some((p) => combined.includes(p))) {
+    return { isNoise: true, reason: 'Teams / SharePoint notification' };
+  }
+
+  // 4. Automated meeting bots & recaps (Read AI, Otter, Fireflies, etc.)
+  if (MEETING_BOT_PATTERNS.some((p) => combined.includes(p))) {
+    return { isNoise: true, reason: 'Meeting bot / automated recap' };
+  }
+
+  // 5. System, quarantine, bounce, and calendar reminder automation
+  if (SYSTEM_SECURITY_PATTERNS.some((p) => combined.includes(p)) || AUTOMATED_SUBJECT_PREFIX_RE.test(subject)) {
+    return { isNoise: true, reason: 'System / calendar notice' };
+  }
+
+  // 6. Promotions, ads, newsletters & bulk no-reply mail
+  if (AUTOMATED_PATTERNS.some((p) => lowerSender.includes(p) || combined.includes(p))) {
+    return { isNoise: true, reason: 'Promotion / newsletter / no-reply' };
+  }
+
+  return { isNoise: false, reason: '' };
+}
+
+function cleanWhitespace(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim();
+}
+
+function stripSubjectPrefixes(subject) {
+  return cleanWhitespace(subject).replace(/^((re|fw|fwd)\s*:\s*)+/i, '').trim();
+}
+
+function stripGreeting(text) {
+  let out = cleanWhitespace(text);
+  // Strip common opening salutations at the start of an excerpt
+  out = out.replace(
+    /^(hi|hello|hey|dear|good\s+(morning|afternoon|evening))\b[^,.!:\n]{0,45}[,.!:]\s*/i,
+    ''
+  );
+  // Strip "Hope you are doing well." style filler
+  out = out.replace(/^i?\s*hope\s+(you('re|\s+are)\s+(doing\s+)?well|this\s+(email\s+)?finds\s+you\s+well)[.!]\s*/i, '');
+  return out.trim();
+}
+
+function truncateText(text, maxLen = 170) {
+  const clean = cleanWhitespace(text);
+  if (clean.length <= maxLen) return clean;
+  const cut = clean.slice(0, maxLen - 1);
+  const lastSpace = cut.lastIndexOf(' ');
+  return `${(lastSpace > maxLen * 0.6 ? cut.slice(0, lastSpace) : cut).trim()}…`;
+}
+
+function splitSentences(text) {
+  const cleaned = stripGreeting(text);
+  if (!cleaned) return [];
+  const raw = cleaned
+    .replace(/\r\n/g, '\n')
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => cleanWhitespace(s))
+    .filter((s) => s.length >= 12);
+  return raw;
+}
+
+function scoreSentenceForSummary(sentence, keywords) {
+  const lower = sentence.toLowerCase();
+  let score = 0;
+  if (sentence.includes('?')) score += 4;
+  for (const kw of keywords) {
+    if (lower.includes(kw)) score += 3;
+  }
+  for (const phrase of ASK_PHRASES) {
+    if (lower.includes(phrase)) score += 2.5;
+  }
+  if (/\b(today|tomorrow|eod|deadline|by\s+\d|monday|tuesday|wednesday|thursday|friday|asap)\b/i.test(lower)) {
+    score += 3;
+  }
+  // Prefer crisp, informative sentences
+  if (sentence.length >= 30 && sentence.length <= 160) score += 1.5;
+  if (lower.startsWith('thanks') || lower.startsWith('thank you') || lower.startsWith('best regards') || lower.startsWith('kind regards') || lower.startsWith('sent from')) {
+    score -= 5;
+  }
+  return score;
+}
+
+function buildExtractiveSummary(subject, bodyExcerpt, preview, allUrgentKeywords) {
+  const source = cleanWhitespace(bodyExcerpt) || cleanWhitespace(preview);
+  const cleanSubj = stripSubjectPrefixes(subject);
+
+  if (!source) {
+    return truncateText(cleanSubj || 'New message (no preview available).', 170);
+  }
+
+  const sentences = splitSentences(source);
+  if (sentences.length === 0) {
+    const cleaned = stripGreeting(source);
+    return truncateText(cleaned || cleanSubj || source, 170);
+  }
+
+  if (sentences.length === 1) {
+    return truncateText(sentences[0], 170);
+  }
+
+  const ranked = sentences
+    .map((text, index) => ({
+      text,
+      index,
+      score: scoreSentenceForSummary(text, allUrgentKeywords) + (index === 0 ? 0.5 : 0),
+    }))
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+
+  const chosen = [ranked[0]];
+  if (ranked[1] && ranked[0].text.length < 115 && ranked[1].score >= 0) {
+    chosen.push(ranked[1]);
+  }
+  chosen.sort((a, b) => a.index - b.index);
+
+  const joined = chosen.map((c) => c.text).join(' ');
+  return truncateText(joined, 170);
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesKeyword(lowerText, kw) {
+  const clean = kw.trim().toLowerCase();
+  if (!clean) return false;
+  if (clean.includes(' ') || clean.length >= 5) {
+    return lowerText.includes(clean);
+  }
+  const re = new RegExp(`\\b${escapeRegExp(clean)}\\b`, 'i');
+  return re.test(lowerText);
+}
+
+function analyzeEmailLocal(email, config = {}) {
+  const sender = cleanWhitespace(email.sender);
+  const senderEmail = cleanWhitespace(email.senderEmail).toLowerCase();
+  const subject = cleanWhitespace(email.subject);
+  const preview = cleanWhitespace(email.preview);
+  const bodyExcerpt = cleanWhitespace(email.bodyExcerpt);
+
+  const unread = Boolean(email.unread);
+  const flagged = Boolean(email.flagged);
+  const highImportance = Boolean(email.highImportance);
+  const mentioned = Boolean(email.mentioned);
+  const replied = Boolean(email.replied);
+
+  const lowerSender = `${sender} ${senderEmail}`.toLowerCase();
+  const combinedText = `${subject} ${preview} ${bodyExcerpt}`.toLowerCase();
+  const askText = `${subject} ${preview} ${bodyExcerpt.slice(0, 600)}`.toLowerCase();
+
+  const vipSenders = Array.isArray(config.vipSenders) ? config.vipSenders : [];
+  const customKeywords = Array.isArray(config.urgentKeywords) ? config.urgentKeywords : [];
+  const allKeywords = [...BUILTIN_URGENT_KEYWORDS, ...customKeywords.filter(Boolean).map((k) => k.toLowerCase())];
+
+  const noise = detectNoise(email, config);
+  if (noise.isNoise && config.filterNoise !== false) {
+    return {
+      summary: buildExtractiveSummary(subject, bodyExcerpt, preview, allKeywords),
+      actionTag: 'Filtered',
+      importanceScore: 5,
+      priority: 'low',
+      needsReply: false,
+      reasons: [noise.reason],
+      source: 'local',
+      hasAsk: false,
+      isAutomated: true,
+      isNoise: true,
+      noiseReason: noise.reason,
+      triageVersion: TRIAGE_VERSION,
+    };
+  }
+
+  let score = 25;
+  const reasons = [];
+
+  if (unread) {
+    score += 15;
+    reasons.push('Unread');
+  }
+  if (flagged) {
+    score += 25;
+    reasons.push('Flagged');
+  }
+  if (highImportance) {
+    score += 25;
+    reasons.push('High importance');
+  }
+  if (mentioned) {
+    score += 20;
+    reasons.push('@Mentioned');
+  }
+
+  const matchedVip = vipSenders.find((v) => v && lowerSender.includes(String(v).toLowerCase().trim()));
+  if (matchedVip) {
+    score += 30;
+    reasons.push(`VIP (${matchedVip})`);
+  }
+
+  const matchedKeywords = [];
+  for (const kw of allKeywords) {
+    if (matchesKeyword(combinedText, kw)) {
+      if (!matchedKeywords.includes(kw)) matchedKeywords.push(kw);
+    }
+  }
+  if (matchedKeywords.length === 1) {
+    score += 15;
+    reasons.push(`Keyword: ${matchedKeywords[0]}`);
+  } else if (matchedKeywords.length >= 2) {
+    score += 25;
+    reasons.push(`Keywords: ${matchedKeywords.slice(0, 2).join(', ')}`);
+  }
+
+  // Subtle boost for genuine Solution Architect / project work signals from non-noise senders
+  const matchedWorkKw = WORK_SIGNAL_KEYWORDS.filter((kw) => matchesKeyword(combinedText, kw));
+  if (!noise.isNoise && matchedWorkKw.length > 0) {
+    score += matchedWorkKw.length >= 2 ? 12 : 8;
+    reasons.push(`Work signal: ${matchedWorkKw.slice(0, 2).join(', ')}`);
+  }
+
+  const hasQuestionMark = /\?/.test(subject) || /\?/.test(preview) || /\?/.test(bodyExcerpt.slice(0, 500));
+  const matchedAskPhrase = ASK_PHRASES.find((p) => askText.includes(p));
+  const hasAsk = Boolean(hasQuestionMark || matchedAskPhrase);
+  if (hasAsk) {
+    score += 15;
+    reasons.push('Direct question / request');
+  }
+
+  const isAutomated = AUTOMATED_PATTERNS.some((p) => lowerSender.includes(p) || combinedText.includes('unsubscribe'));
+  if (isAutomated && !matchedVip && !flagged) {
+    score -= 35;
+    reasons.push('Automated / bulk');
+  }
+
+  if (replied) {
+    score -= 30;
+    reasons.push('Already replied');
+  }
+
+  score = Math.max(0, Math.min(100, Math.round(score)));
+
+  let priority = 'low';
+  if (score >= 75) priority = 'critical';
+  else if (score >= 50) priority = 'high';
+  else if (score >= 25) priority = 'normal';
+
+  const needsReply = flagged || (!replied && !isAutomated && (hasAsk || highImportance || mentioned || score >= 55));
+
+  let actionTag = 'FYI';
+  if (replied) {
+    actionTag = 'Replied';
+  } else if (matchedKeywords.some((k) => /approv|sign off/i.test(k))) {
+    actionTag = 'Approval needed';
+  } else if (matchedKeywords.some((k) => /urgent|asap|eod|deadline|outage|incident|sev|p0|p1|overdue|escalat|blocker/i.test(k))) {
+    actionTag = 'Deadline / Urgent';
+  } else if (flagged) {
+    actionTag = 'Flagged';
+  } else if (mentioned) {
+    actionTag = 'Mentioned';
+  } else if (hasAsk) {
+    actionTag = 'Reply requested';
+  } else if (needsReply) {
+    actionTag = 'Review & reply';
+  }
+
+  const summary = buildExtractiveSummary(subject, bodyExcerpt, preview, allKeywords);
+
+  return {
+    summary,
+    actionTag,
+    importanceScore: score,
+    priority,
+    needsReply,
+    reasons,
+    source: 'local',
+    hasAsk,
+    isAutomated,
+    isNoise: false,
+    noiseReason: '',
+    triageVersion: TRIAGE_VERSION,
+  };
+}
+
+function parseJsonLoose(text) {
+  const raw = String(text || '').trim();
+  if (!raw) throw new Error('Empty LLM response');
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced) {
+      return JSON.parse(fenced[1].trim());
+    }
+    const start = raw.indexOf('{');
+    const end = raw.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      return JSON.parse(raw.slice(start, end + 1));
+    }
+    throw new Error('Could not parse JSON from LLM response');
+  }
+}
+
+function buildLlmPrompt(email, localResult, config = {}) {
+  const body = cleanWhitespace(email.bodyExcerpt || email.preview).slice(0, 1400);
+  const roleContext = cleanWhitespace(config.userRoleContext) ||
+    'Solution Architect — prioritize real customer/client emails, presales/RFP/opportunity discussions, project or technical architecture queries, escalations, and direct official requests from colleagues.';
+  const cats = Array.isArray(email.categories) && email.categories.length > 0 ? email.categories.join(', ') : 'none';
+  return [
+    'You are an executive email triage assistant filtering noise aggressively so the user is only reminded about genuinely important work.',
+    `User role & triage criteria: ${roleContext}`,
+    '',
+    'Classification rules:',
+    '- Mark "shouldIgnore": true and "category": "noise" (with "importanceScore" <= 15 and "needsReply": false) for ANY promotion, ad, newsletter, PR/industry association blast, webinar invite, Microsoft Teams notification, SharePoint alert, automated meeting bot recap (Read AI, Otter, Fireflies), calendar reminder, or security/quarantine digest.',
+    '- Mark "shouldIgnore": false and "category": "work_action" (with "needsReply": true and "importanceScore" >= 60) for real customer/client emails, project or technical architecture queries, presales/RFP/opportunity discussions, approvals, or direct colleague requests needing a response.',
+    '- Mark "shouldIgnore": false and "category": "work_fyi" for genuine official company/project updates that do not require a reply.',
+    '',
+    'Return ONLY a valid JSON object with keys:',
+    '- "summary": concise 1-sentence summary (max 170 chars), focus on what is being asked or decided.',
+    '- "actionTag": short 2-3 word label (e.g. "Approval needed", "Customer query", "Reply requested", "FYI", "Filtered").',
+    '- "needsReply": boolean.',
+    '- "importanceScore": integer 0 to 100.',
+    '- "shouldIgnore": boolean.',
+    '- "category": "work_action" | "work_fyi" | "noise".',
+    '- "reason": short phrase explaining priority or why ignored.',
+    '',
+    `From: ${email.sender || 'Unknown'} ${email.senderEmail ? `<${email.senderEmail}>` : ''}`,
+    `Subject: ${email.subject || '(no subject)'}`,
+    `Outlook categories: ${cats}`,
+    `Flags: unread=${Boolean(email.unread)}, flagged=${Boolean(email.flagged)}, highImportance=${Boolean(email.highImportance)}, mentioned=${Boolean(email.mentioned)}, replied=${Boolean(email.replied)}`,
+    `Heuristic baseline score: ${localResult.importanceScore}`,
+    `Content: ${body || '(no preview)'}`,
+  ].join('\n');
+}
+
+function priorityFromScore(score) {
+  if (score >= 75) return 'critical';
+  if (score >= 50) return 'high';
+  if (score >= 25) return 'normal';
+  return 'low';
+}
+
+function mergeLlmOutput(parsed, localResult, provider, email = {}, config = {}) {
+  const summary = typeof parsed.summary === 'string' && parsed.summary.trim()
+    ? truncateText(parsed.summary, 180)
+    : localResult.summary;
+  let actionTag = typeof parsed.actionTag === 'string' && parsed.actionTag.trim()
+    ? truncateText(parsed.actionTag, 32)
+    : localResult.actionTag;
+  let needsReply = typeof parsed.needsReply === 'boolean'
+    ? parsed.needsReply
+    : localResult.needsReply;
+  let score = Number.isFinite(Number(parsed.importanceScore))
+    ? Math.max(0, Math.min(100, Math.round(Number(parsed.importanceScore))))
+    : localResult.importanceScore;
+  const reason = typeof parsed.reason === 'string' && parsed.reason.trim()
+    ? truncateText(parsed.reason, 60)
+    : null;
+
+  const lowerSender = `${email.sender || ''} ${email.senderEmail || ''}`.toLowerCase();
+  const vipSenders = Array.isArray(config.vipSenders) ? config.vipSenders : [];
+  const isProtected = Boolean(email.flagged || email.boosted || vipSenders.some((v) => v && lowerSender.includes(String(v).toLowerCase().trim())));
+
+  const llmCategory = typeof parsed.category === 'string' ? parsed.category.trim().toLowerCase() : '';
+  const shouldIgnore = !isProtected && config.filterNoise !== false && (parsed.shouldIgnore === true || llmCategory === 'noise');
+
+  let isNoise = false;
+  let noiseReason = '';
+  if (shouldIgnore) {
+    isNoise = true;
+    noiseReason = reason || 'Filtered by AI';
+    needsReply = false;
+    score = Math.min(score, 15);
+    actionTag = 'Filtered';
+  } else if (llmCategory === 'work_action' && needsReply && !email.replied) {
+    score = Math.max(score, 55);
+  }
+
+  const reasons = reason
+    ? [reason, ...localResult.reasons.filter((r) => r !== reason)].slice(0, 5)
+    : localResult.reasons;
+
+  return {
+    ...localResult,
+    summary,
+    actionTag,
+    needsReply,
+    importanceScore: score,
+    priority: priorityFromScore(score),
+    reasons,
+    source: provider,
+    isNoise,
+    noiseReason,
+    triageVersion: TRIAGE_VERSION,
+    llmError: undefined,
+  };
+}
+
+async function summarizeWithLlm(email, localResult, config = {}, fetchImpl = globalThis.fetch, options = {}) {
+  const summarizer = config.summarizer || {};
+  const provider = summarizer.provider || 'local';
+  const minScore = summarizer.minScoreForLlm ?? 30;
+
+  if (provider === 'local') {
+    return { ...localResult, source: 'local' };
+  }
+  if (!options.force && localResult.isNoise) {
+    return { ...localResult, source: 'local' };
+  }
+  if (!options.force && localResult.importanceScore < minScore) {
+    return { ...localResult, source: 'local' };
+  }
+  if (typeof fetchImpl !== 'function') {
+    return { ...localResult, source: 'local', llmError: 'fetch is unavailable' };
+  }
+
+  const prompt = buildLlmPrompt(email, localResult, config);
+  const timeoutMs = options.timeoutMs || 15000;
+  const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined;
+
+  try {
+    let rawText = '';
+
+    if (provider === 'ollama') {
+      const baseUrl = (summarizer.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+      const model = summarizer.model || 'llama3.2';
+      const resp = await fetchImpl(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          stream: false,
+          format: 'json',
+          messages: [
+            { role: 'system', content: 'Respond strictly with valid JSON.' },
+            { role: 'user', content: prompt },
+          ],
+        }),
+        signal,
+      });
+      if (!resp.ok) throw new Error(`Ollama HTTP ${resp.status}`);
+      const data = await resp.json();
+      rawText = data?.message?.content || data?.response || '';
+    } else if (provider === 'gemini') {
+      const apiKey = summarizer.apiKey || '';
+      if (!apiKey) throw new Error('Gemini API key is not configured');
+      const model = summarizer.model || 'gemini-2.0-flash';
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const resp = await fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0.1,
+          },
+        }),
+        signal,
+      });
+      if (!resp.ok) throw new Error(`Gemini HTTP ${resp.status}`);
+      const data = await resp.json();
+      rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    } else if (provider === 'openai') {
+      const apiKey = summarizer.apiKey || '';
+      if (!apiKey) throw new Error('OpenAI API key is not configured');
+      const rawBase = (summarizer.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+      const baseUrl = rawBase.includes('11434') ? 'https://api.openai.com/v1' : rawBase;
+      const model = summarizer.model || 'gpt-4o-mini';
+      const resp = await fetchImpl(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.1,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: 'Respond strictly with valid JSON.' },
+            { role: 'user', content: prompt },
+          ],
+        }),
+        signal,
+      });
+      if (!resp.ok) throw new Error(`OpenAI HTTP ${resp.status}`);
+      const data = await resp.json();
+      rawText = data?.choices?.[0]?.message?.content || '';
+    } else {
+      throw new Error(`Unknown LLM provider: ${provider}`);
+    }
+
+    const parsed = parseJsonLoose(rawText);
+    return mergeLlmOutput(parsed, localResult, provider, email, config);
+  } catch (err) {
+    return {
+      ...localResult,
+      source: 'local',
+      llmError: err && err.message ? err.message : String(err),
+    };
+  }
+}
+
+module.exports = {
+  TRIAGE_VERSION,
+  BUILTIN_URGENT_KEYWORDS,
+  detectNoise,
+  analyzeEmailLocal,
+  summarizeWithLlm,
+  stripSubjectPrefixes,
+  stripGreeting,
+  truncateText,
+  parseJsonLoose,
+  priorityFromScore,
+};
