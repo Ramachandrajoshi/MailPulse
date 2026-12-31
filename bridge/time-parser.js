@@ -146,8 +146,9 @@ function resolveNumericMonthDay(a, b, opts = {}) {
   return dateOrder === 'DMY' ? dmy : mdy;
 }
 
-function inferDateOrderFromMessages(messages) {
-  if (!Array.isArray(messages) || messages.length === 0) return 'MDY';
+function inferDateOrderFromMessages(messages, defaultOrder = 'MDY') {
+  const fallback = defaultOrder === 'DMY' ? 'DMY' : 'MDY';
+  if (!Array.isArray(messages) || messages.length === 0) return fallback;
 
   let dmyScore = 0;
   let mdyScore = 0;
@@ -197,8 +198,8 @@ function inferDateOrderFromMessages(messages) {
   if (sawDmyDate && !sawMdyDate) return 'DMY';
   if (sawMdyDate && !sawDmyDate) return 'MDY';
   if (dmyScore > mdyScore) return 'DMY';
-  if (saw12h && !saw24h && dmyScore === 0) return 'MDY';
-  return 'MDY';
+  if (saw12h && !saw24h && dmyScore === 0) return fallback;
+  return fallback;
 }
 
 function parseSingleTimestamp(raw, now, dateOrder) {
@@ -243,7 +244,16 @@ function parseSingleTimestamp(raw, now, dateOrder) {
     if (ts !== null) return { receivedAt: ts, hasExactTime: Boolean(clock) };
   }
 
-  // 4. "Yesterday" (with optional time)
+  // 4. "Today" (with optional time)
+  const todayMatch = lower.match(/^today(?:\s+(?:at\s+)?(\d{1,2}:\d{2}(?::\d{2})?\s*(?:[ap]m)?))?$/i);
+  if (todayMatch) {
+    const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), 12, 0, 0, 0);
+    const clock = todayMatch[1] ? parseClockTime(todayMatch[1]) : null;
+    if (clock) d.setHours(clock.hour, clock.minute, clock.second, 0);
+    return { receivedAt: d.getTime(), hasExactTime: Boolean(clock) };
+  }
+
+  // 4b. "Yesterday" (with optional time)
   const yestMatch = lower.match(/^yesterday(?:\s+(?:at\s+)?(\d{1,2}:\d{2}(?::\d{2})?\s*(?:[ap]m)?))?$/i);
   if (yestMatch) {
     const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 1, 12, 0, 0, 0);

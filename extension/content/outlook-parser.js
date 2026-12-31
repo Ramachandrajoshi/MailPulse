@@ -1130,12 +1130,159 @@
     return highest;
   }
 
+  const EXTERNAL_BANNER_PATTERNS = [
+    /^\s*\[?\s*(?:external(?:\s+email|\s+sender|\s+mail)?|ext)\s*\]?\s*[:\-–—]?\s*/i,
+    /^\s*(?:caution|warning|notice|attention)\s*[:\-–—]\s*this\s+(?:email|message)\s+(?:originated|was\s+sent)\s+(?:from\s+)?outside\b[^.]*\.(?:\s*(?:do\s+not|please\s+do\s+not|be\s+cautious|verify|only\s+click)[^.]*\.)*\s*/i,
+    /^\s*this\s+(?:email|message)\s+(?:originated|was\s+sent)\s+(?:from\s+)?outside\b[^.]*\.(?:\s*(?:do\s+not|please\s+do\s+not|be\s+cautious|verify|only\s+click)[^.]*\.)*\s*/i,
+    /^\s*you\s+don['’]?t\s+often\s+get\s+email\s+from\s+\S+@\S+\.?\s*(?:learn\s+why\s+this\s+is\s+important\.?)?\s*/i,
+    /^\s*external\s+email\s*[-–—]\s*use\s+caution\.?\s*/i,
+  ];
+
+  function stripExternalBanner(text) {
+    let out = cleanText(text);
+    for (let pass = 0; pass < 3; pass++) {
+      let stripped = false;
+      for (const re of EXTERNAL_BANNER_PATTERNS) {
+        const next = out.replace(re, '').trim();
+        if (next !== out) {
+          out = next;
+          stripped = true;
+        }
+      }
+      if (!stripped) break;
+    }
+    return out;
+  }
+
+  function parseHeaderTimestampMs(raw) {
+    const cleaned = cleanText(raw);
+    if (!cleaned || cleaned.length < 4 || cleaned.length > 80) return NaN;
+
+    // 1. ISO 8601 / browser-parseable full dates with year or explicit time
+    if (/\d{4}[-/]\d{1,2}[-/]\d{1,2}|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b/i.test(cleaned)) {
+      const parsed = Date.parse(cleaned.replace(/\b(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day)?,?\s+/i, ''));
+      if (Number.isFinite(parsed)) return parsed;
+    }
+
+    // 2. Numeric date + optional time: e.g. "Wed 12/30/2026 3:10 PM" or "30/12/2026 15:10"
+    const numMatch = cleaned.match(/^(?:(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day)?,?\s+)?(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})(?:\s+(?:at\s+)?(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([ap]m)?)?$/i);
+    if (numMatch) {
+      let a = Number(numMatch[1]);
+      let b = Number(numMatch[2]);
+      let year = Number(numMatch[3]);
+      if (year < 100) year += year >= 70 ? 1900 : 2000;
+      let month = a;
+      let day = b;
+      if (a > 12 && b <= 12) {
+        day = a;
+        month = b;
+      }
+      let hour = numMatch[4] ? Number(numMatch[4]) : 12;
+      const min = numMatch[5] ? Number(numMatch[5]) : 0;
+      const sec = numMatch[6] ? Number(numMatch[6]) : 0;
+      const mer = numMatch[7] ? numMatch[7].toLowerCase() : '';
+      if (mer === 'am') hour = hour === 12 ? 0 : hour;
+      else if (mer === 'pm') hour = hour === 12 ? 12 : hour + 12;
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour >= 0 && hour <= 23 && min >= 0 && min <= 59) {
+        const dt = new Date(year, month - 1, day, hour, min, sec, 0);
+        if (Number.isFinite(dt.getTime())) return dt.getTime();
+      }
+    }
+
+    // 3. Today / Yesterday with optional time
+    const relDay = cleaned.match(/^(today|yesterday)(?:,?\s+(?:at\s+)?(\d{1,2}):(\d{2})\s*([ap]m)?)?$/i);
+    if (relDay) {
+      const nowD = new Date();
+      const dt = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate() - (relDay[1].toLowerCase() === 'yesterday' ? 1 : 0), 12, 0, 0, 0);
+      if (relDay[2]) {
+        let hour = Number(relDay[2]);
+        const min = Number(relDay[3]);
+        const mer = relDay[4] ? relDay[4].toLowerCase() : '';
+        if (mer === 'am') hour = hour === 12 ? 0 : hour;
+        else if (mer === 'pm') hour = hour === 12 ? 12 : hour + 12;
+        dt.setHours(hour, min, 0, 0);
+      }
+      return dt.getTime();
+    }
+
+    // 4. Time only (e.g. "3:10 PM", "15:10")
+    const clk = cleaned.match(/^(\d{1,2}):(\d{2})\s*([ap]m)?$/i);
+    if (clk) {
+      let hour = Number(clk[1]);
+      const min = Number(clk[2]);
+      const mer = clk[3] ? clk[3].toLowerCase() : '';
+      if (mer === 'am') hour = hour === 12 ? 0 : hour;
+      else if (mer === 'pm') hour = hour === 12 ? 12 : hour + 12;
+      if (hour >= 0 && hour <= 23 && min >= 0 && min <= 59) {
+        const nowD = new Date();
+        return new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate(), hour, min, 0, 0).getTime();
+      }
+    }
+
+    return NaN;
+  }
+
+  function extractMessageTimestamp(rootEl, bodyEl) {
+    if (!rootEl) return NaN;
+    const isInvalid = (n) => {
+      if (!n || n.nodeType !== 1) return true;
+      if (bodyEl && (n === bodyEl || isInsideNode(n, bodyEl))) return true;
+      if (isQuotedContainer(n) || getClosest(n, '#divRplyFwdMsg, #appendonsend, blockquote')) return true;
+      return false;
+    };
+
+    const candidates = queryAll(rootEl, 'time, [data-testid*="Timestamp" i], [data-testid*="DateTime" i], [aria-label], [title], span');
+    for (const node of candidates) {
+      if (isInvalid(node) || isUiActionButton(node)) continue;
+      const tag = String(node.tagName || '').toUpperCase();
+      if (tag === 'TIME') {
+        const dtAttr = getAttr(node, 'datetime');
+        const tsAttr = parseHeaderTimestampMs(dtAttr);
+        if (Number.isFinite(tsAttr)) return tsAttr;
+      }
+      const attrs = [getAttr(node, 'title'), getAttr(node, 'aria-label')];
+      for (const a of attrs) {
+        const ts = parseHeaderTimestampMs(a);
+        if (Number.isFinite(ts)) return ts;
+      }
+      const hasElemChildren = (node.childNodes || []).some((c) => c && c.nodeType === 1);
+      if (!hasElemChildren) {
+        const ts = parseHeaderTimestampMs(node.textContent || '');
+        if (Number.isFinite(ts)) return ts;
+      }
+    }
+    return NaN;
+  }
+
+  function isMessageContainerExpanded(rootEl, bodyEl) {
+    const check = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = String(el.tagName || '').toUpperCase();
+      const role = getAttr(el, 'role').toLowerCase();
+      if (tag === 'BUTTON' || role === 'button' || role === 'menuitem' || role === 'combobox' || role === 'tab') {
+        return false;
+      }
+      return (
+        getAttr(el, 'aria-expanded').toLowerCase() === 'true' ||
+        getAttr(el, 'data-is-expanded').toLowerCase() === 'true' ||
+        getAttr(el, 'aria-selected').toLowerCase() === 'true' ||
+        getAttr(el, 'aria-current').toLowerCase() === 'true' ||
+        getAttr(el, 'data-active').toLowerCase() === 'true'
+      );
+    };
+    return Boolean(
+      check(rootEl) ||
+      check(bodyEl) ||
+      (bodyEl && bodyEl.parentElement && bodyEl.parentElement !== rootEl && check(bodyEl.parentElement))
+    );
+  }
+
   function containerHasUserReplyMarker(container, bodyText) {
     if (bodyText && /\byou replied\s+(?:on|to this message)\b/i.test(bodyText)) {
       return true;
     }
     if (!container) return false;
-    const text = cleanText(String(container.innerText || container.textContent || '')).toLowerCase();
+    const text = cleanText(collectTextExcludingQuotes(container)).toLowerCase();
     if (/\byou replied\s+(?:on|to this message)\b/i.test(text)) {
       return true;
     }
@@ -1172,36 +1319,107 @@
       bodySelector = '[role="document"]';
       bodyEls = queryAll(pane, bodySelector);
     }
+
+    const bodyNoQuotes = bodyEls.map((el) => collectTextExcludingQuotes(el));
+    const msgRoots = bodyEls.map((el) => findLatestMessageRoot(el, pane, bodySelector));
+    const msgTimestamps = bodyEls.length > 1
+      ? bodyEls.map((el, idx) => extractMessageTimestamp(msgRoots[idx], el))
+      : [];
+
     let bodyEl = pane;
     let selectedIdx = 0;
     if (bodyEls.length === 1) {
       bodyEl = bodyEls[0];
       selectedIdx = 0;
     } else if (bodyEls.length > 1) {
-      const normSnippet = selectedPreview.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 40);
+      const normSnippet = stripExternalBanner(selectedPreview)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim()
+        .slice(0, 40);
       let matchedIdx = -1;
-      if (normSnippet.length >= 15) {
-        for (let i = bodyEls.length - 1; i >= 0; i--) {
-          const candidateNorm = cleanText(String(bodyEls[i].innerText || bodyEls[i].textContent || ''))
+      if (normSnippet.length >= 6) {
+        const matchIndices = [];
+        const startsWithIndices = [];
+        for (let i = 0; i < bodyEls.length; i++) {
+          const candidateNorm = stripExternalBanner(bodyNoQuotes[i])
             .toLowerCase()
             .replace(/[^a-z0-9]+/g, ' ')
             .trim();
-          if (candidateNorm.includes(normSnippet)) {
-            matchedIdx = i;
-            break;
+          if (candidateNorm.startsWith(normSnippet)) {
+            startsWithIndices.push(i);
+            matchIndices.push(i);
+          } else if (candidateNorm.includes(normSnippet)) {
+            matchIndices.push(i);
+          }
+        }
+        const pool = startsWithIndices.length > 0 ? startsWithIndices : matchIndices;
+        if (pool.length === 1) {
+          matchedIdx = pool[0];
+        } else if (pool.length > 1) {
+          let bestPoolIdx = pool[pool.length - 1];
+          let bestTs = -Infinity;
+          let firstPoolTs = null;
+          let sawDistinctTs = false;
+          for (const idx of pool) {
+            const ts = msgTimestamps[idx];
+            if (Number.isFinite(ts)) {
+              if (firstPoolTs === null) firstPoolTs = ts;
+              else if (ts !== firstPoolTs) sawDistinctTs = true;
+              if (ts > bestTs) {
+                bestTs = ts;
+                bestPoolIdx = idx;
+              }
+            }
+          }
+          matchedIdx = sawDistinctTs ? bestPoolIdx : pool[pool.length - 1];
+        }
+      }
+
+      if (matchedIdx !== -1) {
+        selectedIdx = matchedIdx;
+      } else {
+        // Fallback 1: compare parsed header timestamps if present and distinct
+        let validTsCount = 0;
+        let minTs = Infinity;
+        let maxTs = -Infinity;
+        let newestTsIdx = -1;
+        for (let i = 0; i < msgTimestamps.length; i++) {
+          const ts = msgTimestamps[i];
+          if (!Number.isFinite(ts)) continue;
+          validTsCount += 1;
+          if (ts < minTs) minTs = ts;
+          if (ts > maxTs) {
+            maxTs = ts;
+            newestTsIdx = i;
+          }
+        }
+        if (validTsCount >= 2 && maxTs > minTs && newestTsIdx !== -1) {
+          selectedIdx = newestTsIdx;
+        } else {
+          // Fallback 2: prefer an explicitly expanded/active container when strictly some are marked
+          const expandedIndices = [];
+          for (let i = 0; i < bodyEls.length; i++) {
+            if (isMessageContainerExpanded(msgRoots[i], bodyEls[i])) {
+              expandedIndices.push(i);
+            }
+          }
+          if (expandedIndices.length > 0 && expandedIndices.length < bodyEls.length) {
+            selectedIdx = expandedIndices[expandedIndices.length - 1];
+          } else {
+            selectedIdx = bodyEls.length - 1;
           }
         }
       }
-      selectedIdx = matchedIdx !== -1 ? matchedIdx : (bodyEls.length - 1);
       bodyEl = bodyEls[selectedIdx];
     }
 
-    const rawBody = bodyEl ? String(bodyEl.innerText || bodyEl.textContent || '') : '';
+    const rawBody = bodyEl ? String(bodyEl.textContent || '') : '';
     const bodyExcerpt = cleanText(rawBody).slice(0, 1500);
-    const latestBodyExcerpt = collectTextExcludingQuotes(bodyEl).slice(0, 1500);
+    const latestBodyExcerpt = (bodyEls.length > 0 ? bodyNoQuotes[selectedIdx] : collectTextExcludingQuotes(bodyEl)).slice(0, 1500);
 
     // Climb up to 25 ancestors to find the full container holding strictly this 1 message
-    const latestMsgRoot = bodyEls.length > 0 ? findLatestMessageRoot(bodyEl, pane, bodySelector) : pane;
+    const latestMsgRoot = bodyEls.length > 0 ? msgRoots[selectedIdx] : pane;
     let toRecipients = extractHeaderRecipients(latestMsgRoot, 'to', bodyEl);
     let ccRecipients = extractHeaderRecipients(latestMsgRoot, 'cc', bodyEl);
     if (bodyEls.length <= 1 && toRecipients.length === 0 && ccRecipients.length === 0 && latestMsgRoot !== pane) {
@@ -1218,8 +1436,8 @@
     if (!threadHasUserReply && bodyEls.length > 1) {
       for (let i = 0; i < bodyEls.length; i++) {
         if (i === selectedIdx) continue;
-        const otherRoot = findLatestMessageRoot(bodyEls[i], pane, bodySelector);
-        const otherText = cleanText(String(bodyEls[i].innerText || bodyEls[i].textContent || ''));
+        const otherRoot = msgRoots[i];
+        const otherText = cleanText(String(bodyEls[i].textContent || ''));
         if (containerHasUserReplyMarker(otherRoot, otherText)) {
           threadHasUserReply = true;
           break;
@@ -1230,12 +1448,30 @@
     // Build compact prior-turn background context from immediately adjacent earlier messages
     let threadContext = '';
     if (bodyEls.length > 1) {
-      const priorEls = selectedIdx > 0
-        ? bodyEls.slice(Math.max(0, selectedIdx - 2), selectedIdx)
-        : bodyEls.slice(1, 3);
+      let isNewestFirst = false;
+      if (selectedIdx === 0) {
+        isNewestFirst = true;
+      } else if (selectedIdx === bodyEls.length - 1) {
+        isNewestFirst = false;
+      } else {
+        // Middle selection: infer thread ordering from header timestamps when available
+        let sawOrder = false;
+        for (let i = 0; i < msgTimestamps.length && !sawOrder; i++) {
+          if (!Number.isFinite(msgTimestamps[i])) continue;
+          for (let j = i + 1; j < msgTimestamps.length; j++) {
+            if (!Number.isFinite(msgTimestamps[j]) || msgTimestamps[i] === msgTimestamps[j]) continue;
+            isNewestFirst = msgTimestamps[i] > msgTimestamps[j];
+            sawOrder = true;
+            break;
+          }
+        }
+      }
+      const priorTexts = isNewestFirst
+        ? bodyNoQuotes.slice(selectedIdx + 1, selectedIdx + 3)
+        : bodyNoQuotes.slice(Math.max(0, selectedIdx - 2), selectedIdx);
       const chunks = [];
-      for (const el of priorEls) {
-        const snippet = collectTextExcludingQuotes(el).replace(/\s+/g, ' ').trim().slice(0, 280);
+      for (const rawPrior of priorTexts) {
+        const snippet = String(rawPrior || '').replace(/\s+/g, ' ').trim().slice(0, 280);
         if (snippet) chunks.push(snippet);
       }
       threadContext = chunks.join('\n---\n').slice(0, 600);
@@ -1268,6 +1504,7 @@
     detectAccountInfo,
     extractMessagesFromDocument,
     extractReadingPane,
+    stripExternalBanner,
     parseRow,
     collectVisibleTextTokens,
     isNonInboxFolderName,

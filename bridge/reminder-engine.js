@@ -18,6 +18,15 @@ function getIntervalMinutes(priority, boosted, config) {
   return 60;
 }
 
+function isOutsideWorkdayQuietHours(config = {}, now = Date.now()) {
+  if (!config?.pauseRemindersOutsideWorkday) return false;
+  const goalsCfg = config?.goals || {};
+  const startHour = Number.isFinite(Number(goalsCfg.workdayStartHour)) ? Number(goalsCfg.workdayStartHour) : 9;
+  const endHour = Number.isFinite(Number(goalsCfg.workdayEndHour)) ? Number(goalsCfg.workdayEndHour) : 20;
+  const hour = new Date(now).getHours();
+  return !(hour >= startHour && hour < endHour);
+}
+
 function evaluateReminders(emails, config = {}, now = Date.now()) {
   const list = Array.isArray(emails) ? emails : Object.values(emails || {});
   const needsReplyList = [];
@@ -28,6 +37,7 @@ function evaluateReminders(emails, config = {}, now = Date.now()) {
 
   const ignoreReadEmails = config?.ignoreReadEmails !== false;
   const maxEmailAgeHours = config?.maxEmailAgeHours ?? 24;
+  const quietHours = isOutsideWorkdayQuietHours(config, now);
 
   for (const email of list) {
     if (!email || email.status === 'done' || email.status === 'dismissed') {
@@ -91,7 +101,7 @@ function evaluateReminders(emails, config = {}, now = Date.now()) {
     const intervalMin = getIntervalMinutes(email.priority, email.boosted, config);
     const intervalMs = intervalMin * 60000;
     const overdue = !email.lastRemindedAt || (now - email.lastRemindedAt >= intervalMs);
-    if (overdue) {
+    if (overdue && !quietHours) {
       dueReminders.push({
         ...enriched,
         reminderIntervalMinutes: intervalMin,
@@ -147,5 +157,6 @@ function evaluateReminders(emails, config = {}, now = Date.now()) {
 module.exports = {
   evaluateReminders,
   getIntervalMinutes,
+  isOutsideWorkdayQuietHours,
   PRIORITY_RANK,
 };

@@ -56,7 +56,9 @@ function computeGoalScorecard(state, needsReplyList = [], now = Date.now()) {
     }
   }
 
-  const pendingReplies = Array.isArray(needsReplyList) ? needsReplyList.length : 0;
+  const pendingReplies = Array.isArray(needsReplyList)
+    ? needsReplyList.length
+    : Math.max(0, Number(needsReplyList) || 0);
   const allAchieved = (goalsTotal > 0 ? goalsPending === 0 : true) && pendingReplies === 0;
 
   return {

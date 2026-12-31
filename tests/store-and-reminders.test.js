@@ -980,3 +980,287 @@ test('rescoreAllActive is a no-op when nothing changed, replyArrivedRaw honors w
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('reading pane + inbox batch convId deduplication avoids double enrichment and duplicate LLM candidates', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
+    const config = {
+      ...createDefaultConfig(),
+      summarizer: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', model: 'llama3.2', minScoreForLlm: 10 },
+    };
+    const now = new Date(2026, 11, 30, 14, 0, 0, 0).getTime();
+
+    // Baseline sync without Reading Pane body
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1', accountEmail: 'me@company.com' },
+      [{
+        convId: 'rp-dedup',
+        sender: 'Sarah',
+        senderEmail: 'sarah@client.com',
+        subject: 'Rollout approval',
+        preview: 'Could you approve the rollout today?',
+        timeText: '1:55 PM',
+        unread: true,
+      }],
+      config,
+      { now, folder: 'Inbox' }
+    );
+
+    // Sync with SAME convId in both messages AND readingPane with expanded body and To recipients
+    const queued = [];
+    const res = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1', accountEmail: 'me@company.com' },
+      [{
+        convId: 'rp-dedup',
+        sender: 'Sarah',
+        senderEmail: 'sarah@client.com',
+        subject: 'Rollout approval',
+        preview: 'Could you approve the rollout today?',
+        timeText: '1:55 PM',
+        unread: true,
+      }],
+      config,
+      {
+        now: now + 2000,
+        folder: 'Inbox',
+        readingPane: {
+          convId: 'rp-dedup',
+          subject: 'Rollout approval',
+          bodyExcerpt: 'Hi, could you please approve the production rollout window before 5 PM today? All QA regression checks passed.',
+          latestBodyExcerpt: 'Hi, could you please approve the production rollout window before 5 PM today? All QA regression checks passed.',
+          toRecipients: ['Me <me@company.com>'],
+          ccRecipients: [],
+          recipientRole: 'to',
+        },
+        onNeedsLlm: (email) => queued.push(email.id),
+      }
+    );
+
+    assert.equal(res.llmCandidates.length, 1, 'must push exactly one LLM candidate for a convId present in both batch and readingPane');
+    assert.equal(queued.length, 1, 'must invoke onNeedsLlm once');
+    assert.equal(store.state.emails['p1::rp-dedup'].recipientRole, 'to');
+    assert.ok(store.state.emails['p1::rp-dedup'].bodyExcerpt.includes('All QA regression checks passed'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('rapid sender-change reply within 60s triggers threadChanged while whitespace jitter does not reopen done threads', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
+    const config = createDefaultConfig();
+    const now = new Date(2026, 11, 30, 14, 0, 0, 0).getTime();
+
+    // Baseline sync with group thread message from Alice at 1:58 PM
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      [{
+        convId: 'grp-1',
+        sender: 'Alice',
+        senderEmail: 'alice@client.com',
+        subject: 'Cutover plan',
+        preview: 'Sounds good, ready to proceed.',
+        timeText: '1:58 PM',
+        unread: true,
+      }],
+      config,
+      { now, folder: 'Inbox' }
+    );
+    store.applyEmailAction('p1::grp-1', 'done', {}, now + 500);
+
+    // Same sender, same time, only extra whitespace in preview -> must stay done
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      [{
+        convId: 'grp-1',
+        sender: 'Alice',
+        senderEmail: 'alice@client.com',
+        subject: 'Cutover plan',
+        preview: 'Sounds   good,  ready to proceed.',
+        timeText: '1:58 PM',
+        unread: true,
+      }],
+      config,
+      { now: now + 1000, folder: 'Inbox' }
+    );
+    assert.equal(store.state.emails['p1::grp-1'].status, 'done', 'whitespace-only jitter must not reopen done thread');
+
+    // Different participant (Bob) replies within the same minute with identical preview -> MUST reopen & alert
+    const senderChangeRes = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      [{
+        convId: 'grp-1',
+        sender: 'Bob',
+        senderEmail: 'bob@client.com',
+        subject: 'Cutover plan',
+        preview: 'Sounds good, ready to proceed.',
+        timeText: '1:58 PM',
+        unread: true,
+      }],
+      config,
+      { now: now + 2000, folder: 'Inbox' }
+    );
+    assert.equal(senderChangeRes.newArrivalCount, 1);
+    assert.equal(store.state.emails['p1::grp-1'].status, 'active');
+    assert.equal(store.state.emails['p1::grp-1'].sender, 'Bob');
+
+    // Same sender jumps forward by exactly 1 minute (60s) with same preview -> triggers threadChanged
+    store.applyEmailAction('p1::grp-1', 'done', {}, now + 2500);
+    const minJumpRes = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      [{
+        convId: 'grp-1',
+        sender: 'Bob',
+        senderEmail: 'bob@client.com',
+        subject: 'Cutover plan',
+        preview: 'Sounds good, ready to proceed.',
+        timeText: '1:59 PM',
+        unread: true,
+      }],
+      config,
+      { now: now + 3000, folder: 'Inbox' }
+    );
+    assert.equal(minJumpRes.newArrivalCount, 1);
+    assert.equal(store.state.emails['p1::grp-1'].status, 'active');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('idle heartbeat throttles state.json writes for 120 seconds', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MailPulseStore(dir, { saveDebounceMs: 1000 });
+    const config = createDefaultConfig();
+    const t0 = Date.now();
+    const msg = [{
+      convId: 'hb-1',
+      sender: 'Alice',
+      senderEmail: 'alice@client.com',
+      subject: 'Status',
+      preview: 'All green',
+      timeText: '10:00 AM',
+      unread: false,
+    }];
+
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      msg,
+      config,
+      { now: t0, folder: 'Inbox' }
+    );
+    store.flush();
+    assert.ok(store._lastSavedAt > 0);
+
+    let scheduleCalls = 0;
+    const origSchedule = store._scheduleSave.bind(store);
+    store._scheduleSave = () => {
+      scheduleCalls += 1;
+      return origSchedule();
+    };
+
+    // Idle heartbeat 20s later (changed === false) -> throttled
+    const rIdle = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      msg,
+      config,
+      { now: t0 + 20_000, folder: 'Inbox' }
+    );
+    assert.equal(rIdle.changed, false);
+    assert.equal(scheduleCalls, 0);
+
+    // After >= 120s without saving (keep lastHeartbeatAt fresh so changed stays false)
+    store._lastSavedAt = t0 - 125_000;
+    const rDue = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      msg,
+      config,
+      { now: t0 + 25_000, folder: 'Inbox' }
+    );
+    assert.equal(rDue.changed, false);
+    assert.equal(scheduleCalls, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pauseRemindersOutsideWorkday suppresses dueReminders outside workday hours while preserving needsReplyList', () => {
+  const emails = [{
+    id: 'a::quiet-1',
+    priority: 'critical',
+    importanceScore: 90,
+    unread: true,
+    needsReply: true,
+    status: 'active',
+    firstSeenAt: new Date(2026, 11, 30, 22, 0, 0, 0).getTime(),
+    lastRemindedAt: null,
+    snoozedUntil: null,
+  }];
+  const cfg = {
+    pauseRemindersOutsideWorkday: true,
+    reminderIntervals: { critical: 15, high: 30 },
+    goals: { workdayStartHour: 9, workdayEndHour: 18 },
+  };
+
+  // Outside workday (22:30 local) -> needsReplyList kept, dueReminders empty
+  const nightNow = new Date(2026, 11, 30, 22, 30, 0, 0).getTime();
+  const nightRes = evaluateReminders(emails, cfg, nightNow);
+  assert.equal(nightRes.needsReplyList.length, 1);
+  assert.equal(nightRes.counts.needsReply, 1);
+  assert.equal(nightRes.counts.critical, 1);
+  assert.equal(nightRes.dueReminders.length, 0);
+  assert.equal(nightRes.counts.due, 0);
+
+  // Inside workday (10:30 local) -> both populated
+  const dayNow = new Date(2026, 11, 30, 10, 30, 0, 0).getTime();
+  const dayRes = evaluateReminders(emails, cfg, dayNow);
+  assert.equal(dayRes.needsReplyList.length, 1);
+  assert.equal(dayRes.dueReminders.length, 1);
+
+  // Disabled (default) -> dueReminders populated even at night
+  const offRes = evaluateReminders(emails, { ...cfg, pauseRemindersOutsideWorkday: false }, nightNow);
+  assert.equal(offRes.dueReminders.length, 1);
+});
+
+test('hasPendingTimeSensitiveUpdate matches quiet hours, snoozes, and due reminders without full snapshot work', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
+    const now = new Date(2026, 11, 30, 22, 30, 0, 0).getTime();
+    const cfg = {
+      ...createDefaultConfig(),
+      pauseRemindersOutsideWorkday: true,
+      goals: { enabled: false, workdayStartHour: 9, workdayEndHour: 18 },
+    };
+
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      [{
+        convId: 'q-check',
+        sender: 'Client',
+        senderEmail: 'client@acme.com',
+        subject: 'Urgent question?',
+        preview: 'Can you reply?',
+        timeText: '10:25 PM',
+        unread: true,
+      }],
+      cfg,
+      { now, folder: 'Inbox' }
+    );
+    assert.equal(store.hasPendingTimeSensitiveUpdate(cfg, now), false, 'quiet hours suppresses due check');
+    assert.equal(store.hasPendingTimeSensitiveUpdate({ ...cfg, pauseRemindersOutsideWorkday: false }, now), true);
+
+    store.markReminded(['p1::q-check'], now);
+    assert.equal(store.hasPendingTimeSensitiveUpdate({ ...cfg, pauseRemindersOutsideWorkday: false }, now), false);
+
+    // Snooze then expire via clearExpiredSnoozes
+    store.applyEmailAction('p1::q-check', 'snooze', { until: now + 60_000 }, now);
+    assert.equal(store.clearExpiredSnoozes(now + 30_000), 0);
+    assert.equal(store.clearExpiredSnoozes(now + 60_000), 1);
+    assert.equal(store.state.emails['p1::q-check'].snoozedUntil, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

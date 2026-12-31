@@ -613,6 +613,7 @@ async function handleOutlookBatch(payload) {
           accountEmail: effectiveEmail,
           accountName: effectiveName,
           host: payload.host || '',
+          localeDateOrder: payload.localeDateOrder || '',
         },
         folder: payload.folder || '',
         watchingInbox: payload.watchingInbox !== false,

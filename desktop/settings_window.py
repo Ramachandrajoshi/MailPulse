@@ -202,6 +202,7 @@ class SettingsWindow:
             "teams_format": tk.StringVar(master=self.win, value="adaptive_card"),
             "crit_interval": tk.StringVar(master=self.win, value="15"),
             "high_interval": tk.StringVar(master=self.win, value="30"),
+            "pause_outside_workday": tk.BooleanVar(master=self.win, value=False),
             "goals_interval": tk.StringVar(master=self.win, value="120"),
             "goals_start": tk.StringVar(master=self.win, value="9"),
             "goals_end": tk.StringVar(master=self.win, value="20"),
@@ -721,6 +722,23 @@ class SettingsWindow:
         self._label(high_box, "High reminder (minutes)").pack(anchor="w", pady=(0, 3))
         self._entry(high_box, self.vars["high_interval"], width=10).pack(anchor="w", ipady=4)  # type: ignore[arg-type]
 
+        cb_quiet = self._checkbox(
+            parent,
+            "Pause email reminder popups outside workday hours",
+            self.vars["pause_outside_workday"],  # type: ignore[arg-type]
+        )
+        cb_quiet.grid(row=r, column=0, sticky="w", pady=(0, 4))
+        r += 1
+        tk.Label(
+            parent,
+            text="Uses Workday Start/End hours from Goals & Profiles tab. Counts & badges stay live.",
+            bg=BG_BASE,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).grid(row=r, column=0, sticky="w", pady=(0, 8))
+        r += 1
+
     def _build_goals_tab(self, parent: tk.Frame) -> None:
         r = 0
         r = self._section_header(parent, "Daily Goals & Check-Ins", r)
@@ -940,6 +958,7 @@ class SettingsWindow:
 
             self.vars["crit_interval"].set(str(rem.get("critical") if rem.get("critical") is not None else 15))
             self.vars["high_interval"].set(str(rem.get("high") if rem.get("high") is not None else 30))
+            self.vars["pause_outside_workday"].set(bool(s.get("pauseRemindersOutsideWorkday")))
 
             self.vars["goals_enabled"].set(goals.get("enabled") is not False)
             self.vars["goals_interval"].set(
@@ -1008,6 +1027,7 @@ class SettingsWindow:
                 "critical": _to_int(self.vars["crit_interval"].get(), 15),
                 "high": _to_int(self.vars["high_interval"].get(), 30),
             },
+            "pauseRemindersOutsideWorkday": bool(self.vars["pause_outside_workday"].get()),
             "teams": teams,
             "goals": {
                 "enabled": bool(self.vars["goals_enabled"].get()),

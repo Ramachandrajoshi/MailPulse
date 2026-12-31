@@ -50,6 +50,7 @@ function createDefaultConfig() {
     filterNoise: true,
     ignoreReadEmails: true,
     maxEmailAgeHours: 24,
+    pauseRemindersOutsideWorkday: false,
     userRoleContext: DEFAULT_ROLE_CONTEXT,
     reminderIntervals: {
       critical: 15,
@@ -186,6 +187,9 @@ function normalizeConfig(raw, fallback = createDefaultConfig()) {
     filterNoise: typeof src.filterNoise === 'boolean' ? src.filterNoise : fallback.filterNoise,
     ignoreReadEmails: typeof src.ignoreReadEmails === 'boolean' ? src.ignoreReadEmails : fallback.ignoreReadEmails,
     maxEmailAgeHours: clampInt(src.maxEmailAgeHours, 1, 720, fallback.maxEmailAgeHours),
+    pauseRemindersOutsideWorkday: typeof src.pauseRemindersOutsideWorkday === 'boolean'
+      ? src.pauseRemindersOutsideWorkday
+      : Boolean(fallback.pauseRemindersOutsideWorkday),
     userRoleContext: typeof src.userRoleContext === 'string' && src.userRoleContext.trim()
       ? src.userRoleContext.trim().slice(0, 800)
       : fallback.userRoleContext,
@@ -352,6 +356,7 @@ function getPublicSettings(config) {
     filterNoise: config.filterNoise !== false,
     ignoreReadEmails: config.ignoreReadEmails !== false,
     maxEmailAgeHours: config.maxEmailAgeHours ?? 24,
+    pauseRemindersOutsideWorkday: Boolean(config.pauseRemindersOutsideWorkday),
     userRoleContext: config.userRoleContext || DEFAULT_ROLE_CONTEXT,
     reminderIntervals: {
       critical: config.reminderIntervals?.critical ?? 15,
@@ -431,6 +436,9 @@ function updateSettings(current, patch) {
     filterNoise: typeof p.filterNoise === 'boolean' ? p.filterNoise : current.filterNoise,
     ignoreReadEmails: typeof p.ignoreReadEmails === 'boolean' ? p.ignoreReadEmails : current.ignoreReadEmails,
     maxEmailAgeHours: p.maxEmailAgeHours !== undefined ? p.maxEmailAgeHours : current.maxEmailAgeHours,
+    pauseRemindersOutsideWorkday: typeof p.pauseRemindersOutsideWorkday === 'boolean'
+      ? p.pauseRemindersOutsideWorkday
+      : Boolean(current.pauseRemindersOutsideWorkday),
     userRoleContext: typeof p.userRoleContext === 'string' ? p.userRoleContext : current.userRoleContext,
     reminderIntervals: p.reminderIntervals !== undefined
       ? { ...current.reminderIntervals, ...p.reminderIntervals }

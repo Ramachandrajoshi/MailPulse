@@ -149,3 +149,48 @@ test('formatReceivedDisplay and isEmailTooOld behave as expected', () => {
   assert.equal(isEmailTooOld(old, 0, NOW), false);
   assert.equal(isEmailTooOld(fallbackOld, 24, NOW), true);
 });
+
+test('inferDateOrderFromMessages honors defaultOrder DMY for ambiguous 1-12 dates with 12h AM/PM', () => {
+  const ambiguous12h = [
+    { timeText: '02/01/2027 9:30 AM' },
+    { timeText: '05/01/2027 4:15 PM' },
+  ];
+  assert.equal(inferDateOrderFromMessages(ambiguous12h), 'MDY');
+  assert.equal(inferDateOrderFromMessages(ambiguous12h, 'DMY'), 'DMY');
+
+  // After both Jan 2 and Feb 1 are in the past, DMY resolves 02/01/2027 -> Jan 2, 2027
+  const febNow = new Date(2027, 1, 10, 12, 0, 0, 0).getTime();
+  const order = inferDateOrderFromMessages(ambiguous12h, 'DMY');
+  const parsed = parseReceivedTime('02/01/2027 9:30 AM', febNow, { dateOrder: order });
+  const d = new Date(parsed.receivedAt);
+  assert.equal(d.getFullYear(), 2027);
+  assert.equal(d.getMonth(), 0);
+  assert.equal(d.getDate(), 2);
+  assert.equal(d.getHours(), 9);
+  assert.equal(d.getMinutes(), 30);
+
+  // Unambiguous >12 date still overrides defaultOrder
+  assert.equal(inferDateOrderFromMessages([{ timeText: '12/21/2026 9:30 AM' }], 'DMY'), 'MDY');
+});
+
+test('parseReceivedTime handles Today, Today 3:05 PM, Today, 3:05 PM, and Today at 15:05', () => {
+  const bare = parseReceivedTime('Today', NOW);
+  assert.equal(bare.hasExactTime, false);
+  assert.equal(new Date(bare.receivedAt).getDate(), 30);
+  assert.equal(bare.receivedDisplay, 'Today');
+
+  const withTime = parseReceivedTime('Today 3:05 PM', NOW);
+  assert.equal(withTime.hasExactTime, true);
+  assert.equal(new Date(withTime.receivedAt).getDate(), 30);
+  assert.equal(new Date(withTime.receivedAt).getHours(), 15);
+  assert.equal(new Date(withTime.receivedAt).getMinutes(), 5);
+  assert.equal(withTime.receivedDisplay, 'Today, 3:05 PM');
+
+  const withComma = parseReceivedTime('Today, 3:05 PM', NOW);
+  assert.equal(withComma.hasExactTime, true);
+  assert.equal(withComma.receivedAt, withTime.receivedAt);
+
+  const withAt24 = parseReceivedTime('Today at 15:05', NOW);
+  assert.equal(withAt24.hasExactTime, true);
+  assert.equal(withAt24.receivedAt, withTime.receivedAt);
+});

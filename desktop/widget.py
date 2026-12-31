@@ -195,6 +195,7 @@ class MailPulseDesktopWidget:
         self._saved_pos: tuple[int, int] | None = None
         self._tray: SystemTrayIcon | None = None
         self._settings_window: SettingsWindow | None = None
+        self._relative_tick_after_id: str | None = None
 
         # Restore persisted UI preferences before initial window placement
         self._load_ui_prefs()
@@ -226,7 +227,7 @@ class MailPulseDesktopWidget:
         self._pin_btn: tk.Label | None = None
         self._pin_sig: bool | None = None
         self._dnd_btn: tk.Label | None = None
-        self._dnd_sig: bool | None = None
+        self._dnd_sig: str | None = None
         self._chips_wrapper: tk.Frame | None = None
         self._chips_row: tk.Frame | None = None
         self._chips_sig: tuple[Any, ...] | None = None
@@ -288,6 +289,7 @@ class MailPulseDesktopWidget:
             self._sse_thread.start()
             self._start_tray_icon()
             self.root.after(QUEUE_DRAIN_MS, self._drain_queue)
+            self._relative_tick_after_id = self.root.after(60_000, self._relative_time_tick)
         elif self.smoke_test:
             # Render both pill and expanded drawer to verify layout, then exit 0
             self.root.after(120, self._smoke_step_expand)
@@ -760,16 +762,22 @@ class MailPulseDesktopWidget:
             self._update_pill_ui()
         self._save_ui_prefs()
 
-    def _update_dnd_button(self) -> None:
-        active = is_dnd_active(self.dnd_until_ms)
+    def _update_dnd_button(self, now_ms: float | None = None) -> None:
+        now = time.time() * 1000.0 if now_ms is None else float(now_ms)
+        active = is_dnd_active(self.dnd_until_ms, now_ms=now)
         if not active and self.dnd_until_ms is not None:
             self.dnd_until_ms = None
-        if not self._dnd_btn or self._dnd_sig == active:
+        if active and self.dnd_until_ms is not None:
+            diff_min = max(1, round((float(self.dnd_until_ms) - now) / 60000.0))
+            label = f"DND {diff_min}m" if diff_min <= 90 else "DND"
+        else:
+            label = "Mute"
+        if not self._dnd_btn or self._dnd_sig == label:
             return
-        self._dnd_sig = active
+        self._dnd_sig = label
         _update_button(
             self._dnd_btn,
-            text="DND" if active else "Mute",
+            text=label,
             fg="#fcd34d" if active else FG_MUTED,
         )
 
@@ -951,9 +959,82 @@ class MailPulseDesktopWidget:
             pass
         self.quit_app()
 
+    def _relative_time_tick(self) -> None:
+        self._relative_tick_after_id = None
+        if self.stop_event.is_set():
+            return
+        self._refresh_relative_times()
+        try:
+            self._relative_tick_after_id = self.root.after(60_000, self._relative_time_tick)
+        except tk.TclError:
+            pass
+
+    def _refresh_relative_times(self, now_ms: float | None = None) -> None:
+        now = time.time() * 1000.0 if now_ms is None else float(now_ms)
+
+        if self.dnd_until_ms is not None:
+            if not is_dnd_active(self.dnd_until_ms, now_ms=now):
+                self.dnd_until_ms = None
+                if self._rendered_mode == "drawer":
+                    self._update_dnd_button(now_ms=now)
+                elif self._rendered_mode == "pill":
+                    self._update_pill_ui()
+                self._save_ui_prefs()
+            elif self._rendered_mode == "drawer":
+                self._update_dnd_button(now_ms=now)
+
+        if isinstance(self.state, dict):
+            seen_ids: set[int] = set()
+            for key in ("emails", "allUnread", "snoozed", "filtered"):
+                items = self.state.get(key)
+                if not isinstance(items, list):
+                    continue
+                for email in items:
+                    if not isinstance(email, dict) or id(email) in seen_ids:
+                        continue
+                    seen_ids.add(id(email))
+                    effective_ts = email.get("receivedAt")
+                    if not isinstance(effective_ts, (int, float)):
+                        effective_ts = email.get("firstSeenAt")
+                    if isinstance(effective_ts, (int, float)):
+                        email["waitingMinutes"] = max(0, int((now - float(effective_ts)) // 60000))
+
+        if self.expanded and self._rendered_mode == "drawer" and self._email_card_refs and self.active_tab != "goals":
+            mode = (
+                "active"
+                if self.active_tab == "needsReply"
+                else "allUnread"
+                if self.active_tab == "allUnread"
+                else "filtered"
+                if self.active_tab == "filtered"
+                else "snoozed"
+            )
+            any_updated = False
+            for email in self._current_visible_emails:
+                eid = str(email.get("id") or "")
+                ref = self._email_card_refs.get(eid)
+                if not ref:
+                    continue
+                right_txt = format_card_time(email, mode, now_ms=now)
+                if ref["right_txt"] != right_txt:
+                    try:
+                        ref["time_lbl"].configure(text=right_txt)
+                    except tk.TclError:
+                        continue
+                    ref["right_txt"] = right_txt
+                    any_updated = True
+            if any_updated:
+                self._content_sig = None
+
     def quit_app(self) -> None:
         self.stop_event.set()
         self.refresh_event.set()
+        if self._relative_tick_after_id is not None:
+            try:
+                self.root.after_cancel(self._relative_tick_after_id)
+            except tk.TclError:
+                pass
+            self._relative_tick_after_id = None
         self._hide_toast()
         if self._settings_window is not None:
             try:
@@ -1367,7 +1448,7 @@ class MailPulseDesktopWidget:
         )
         self._dnd_btn.bind("<Button-1>", self._popup_dnd_menu)
         self._dnd_btn.pack(side="right", padx=(0, 2))
-        self._dnd_sig = dnd_active
+        self._dnd_sig = "DND" if dnd_active else "Mute"
         _make_button(
             hdr, "↻", lambda: (self._trigger_refresh(force=True), self._show_notice("Refreshing…")), bg=BG_SURFACE, hover_bg=BG_BTN, fg=FG_SECONDARY, font=("Segoe UI", 10, "bold"), padx=6, pady=1
         ).pack(side="right", padx=(0, 2))

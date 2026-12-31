@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const { atomicWriteJson, DEFAULT_DATA_DIR } = require('./config');
 const { analyzeEmailLocal, buildUrgencyReason, TRIAGE_VERSION } = require('./summarizer');
 const { sanitizeAccountEmail } = require('./addressing');
-const { evaluateReminders } = require('./reminder-engine');
+const { evaluateReminders, getIntervalMinutes, isOutsideWorkdayQuietHours } = require('./reminder-engine');
 const { getLocalDateKey, getPreviousDateKey, computeGoalScorecard, evaluateGoalReminder } = require('./goals');
 const {
   inferDateOrderFromMessages,
@@ -49,6 +49,10 @@ function normalizeRecipients(input) {
     if (out.length >= 20) break;
   }
   return out;
+}
+
+function normalizePreviewText(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim();
 }
 
 function sameStringArray(a, b) {
@@ -157,7 +161,7 @@ function matchExistingEmail(raw, existing, nextProfile, { dateOrder, maxEmailAge
   const profileId = nextProfile.profileId;
   const id = `${profileId}::${convId}`;
   const rawPreview = String(raw.preview || '').trim().slice(0, 400);
-  const previewChangedEarly = Boolean(existing && existing.preview !== rawPreview);
+  const previewChangedEarly = Boolean(existing && normalizePreviewText(existing.preview) !== normalizePreviewText(rawPreview));
   const rawBody = String(raw.bodyExcerpt || '').trim().slice(0, 1500);
   const bodyExcerpt = rawBody || (previewChangedEarly ? '' : String(existing?.bodyExcerpt || '').trim().slice(0, 1500));
   const rawLatest = String(raw.latestBodyExcerpt || '').trim().slice(0, 1500);
@@ -214,11 +218,25 @@ function matchExistingEmail(raw, existing, nextProfile, { dateOrder, maxEmailAge
   let hasExactTime = parsedTime.hasExactTime;
 
   // Preserve previously captured timestamp when Outlook reformats timeText (e.g. "3:01 PM" -> "Tue 3:01 PM" or "Wed 12/30")
-  if (existing && existing.preview === normalized.preview && existing.subject === normalized.subject && Number.isFinite(existing.receivedAt)) {
+  if (
+    existing &&
+    normalizePreviewText(existing.preview) === normalizePreviewText(normalized.preview) &&
+    existing.subject === normalized.subject &&
+    Number.isFinite(existing.receivedAt)
+  ) {
+    const isForwardUnreadTick = Boolean(
+      normalized.unread &&
+      existing.hasExactTime &&
+      hasExactTime &&
+      Number.isFinite(receivedAt) &&
+      receivedAt - existing.receivedAt >= 60000 &&
+      existing.timeText !== normalized.timeText &&
+      !/\bago\b/i.test(normalized.timeText)
+    );
     if (
       !Number.isFinite(receivedAt) ||
       (existing.hasExactTime && !hasExactTime) ||
-      Math.abs(receivedAt - existing.receivedAt) <= 12 * 3600000
+      (!isForwardUnreadTick && Math.abs(receivedAt - existing.receivedAt) <= 12 * 3600000)
     ) {
       receivedAt = existing.receivedAt;
       hasExactTime = Boolean(existing.hasExactTime);
@@ -288,9 +306,15 @@ function mergeReplyState(
     Boolean(existing.userParticipatedInThread) !== Boolean(normalized.userParticipatedInThread) ||
     !sameStringArray(existing.toRecipients, normalized.toRecipients) ||
     !sameStringArray(existing.ccRecipients, normalized.ccRecipients);
-  const previewChanged = existing.preview !== normalized.preview;
-  const timeJumpedForward = Number.isFinite(receivedAt) && Number.isFinite(existing.receivedAt) && (receivedAt - existing.receivedAt > 2 * 60000);
-  const threadChanged = previewChanged || timeJumpedForward;
+  const previewChanged = normalizePreviewText(existing.preview) !== normalizePreviewText(normalized.preview);
+  const timeJumpedForward = Number.isFinite(receivedAt) && Number.isFinite(existing.receivedAt) && (receivedAt - existing.receivedAt >= 60000);
+  const senderChanged = Boolean(
+    normalized.unread &&
+    existing.sender &&
+    normalized.sender &&
+    existing.sender.toLowerCase() !== normalized.sender.toLowerCase()
+  );
+  const threadChanged = previewChanged || timeJumpedForward || senderChanged;
   const newTurnAfterReply = Boolean(existing.repliedThreadFingerprint && existing.repliedThreadFingerprint !== threadFingerprint);
 
   const rpConfirmedLatestUserReply = Boolean(
@@ -368,8 +392,9 @@ function mergeReplyState(
     (threadChanged || newTurnAfterReply) &&
     isFreshArrival
   );
+  let replyLocal = null;
   if (replyArrivedRaw) {
-    const replyLocal = analyzeEmailLocal({
+    replyLocal = analyzeEmailLocal({
       ...existing,
       ...normalized,
       accountEmail: nextProfile.accountEmail,
@@ -442,10 +467,12 @@ function mergeReplyState(
     bodyExpanded,
     addressingChanged,
     previewChanged,
+    senderChanged,
     flagsChanged,
     reopened,
     clearedStaleReplied,
     replyArrivedRaw,
+    replyLocal,
   };
 }
 
@@ -468,6 +495,7 @@ function applyTriageUpdate(
     ignoreRead,
     isTooOld,
     now,
+    precomputedLocal = null,
   }
 ) {
   Object.assign(existing, normalized, {
@@ -480,7 +508,7 @@ function applyTriageUpdate(
     threadFingerprint,
     lastUpdatedAt: now,
   });
-  const local = analyzeEmailLocal(existing, config);
+  const local = precomputedLocal || analyzeEmailLocal(existing, config);
   const preserveLlm = existing.summarySource && existing.summarySource !== 'local' && !previewChanged && !bodyExpanded && !addressingChanged && !reopened && !clearedStaleReplied;
   existing.importanceScore = local.importanceScore;
   existing.priority = local.priority;
@@ -543,6 +571,7 @@ class MailPulseStore {
     this.statePath = path.join(dataDir, 'state.json');
     this.saveDebounceMs = options.saveDebounceMs ?? 1000;
     this._saveTimer = null;
+    this._lastSavedAt = 0;
     this.state = {
       version: 1,
       profiles: {},
@@ -609,6 +638,10 @@ class MailPulseStore {
     }
   }
 
+  bumpVersion() {
+    this._bumpVersion();
+  }
+
   flush() {
     if (this._saveTimer) {
       clearTimeout(this._saveTimer);
@@ -616,6 +649,7 @@ class MailPulseStore {
     }
     try {
       atomicWriteJson(this.statePath, this.state, { compact: true });
+      this._lastSavedAt = Date.now();
     } catch (err) {
       // Keep running in memory; caller logs if needed
       console.error('[MailPulse Store] Failed to persist state:', err.message);
@@ -644,8 +678,12 @@ class MailPulseStore {
     const hadFolderBaseline = Boolean(hadBaselineSync && prevSyncedFolders[folderKey]);
 
     const messages = Array.isArray(rawMessages) ? rawMessages : [];
-    const inferredDateOrder = messages.length > 0 ? inferDateOrderFromMessages(messages) : '';
-    const dateOrder = inferredDateOrder || prevProfile.dateOrder || 'MDY';
+    const rawLocaleOrder = String(profileMeta.localeDateOrder || '').toUpperCase().trim();
+    const localeDateOrder = (rawLocaleOrder === 'DMY' || rawLocaleOrder === 'MDY')
+      ? rawLocaleOrder
+      : (prevProfile.localeDateOrder === 'DMY' || prevProfile.localeDateOrder === 'MDY' ? prevProfile.localeDateOrder : 'MDY');
+    const inferredDateOrder = messages.length > 0 ? inferDateOrderFromMessages(messages, localeDateOrder) : '';
+    const dateOrder = inferredDateOrder || prevProfile.dateOrder || localeDateOrder;
 
     const nextProfile = {
       profileId,
@@ -662,6 +700,7 @@ class MailPulseStore {
       hasSyncedInbox: hadBaselineSync,
       syncedFolders: prevSyncedFolders,
       dateOrder,
+      localeDateOrder,
     };
 
     const metaChanged =
@@ -672,6 +711,7 @@ class MailPulseStore {
       prevProfile.host !== nextProfile.host ||
       prevProfile.folder !== nextProfile.folder ||
       prevProfile.watchingInbox !== nextProfile.watchingInbox ||
+      prevProfile.localeDateOrder !== nextProfile.localeDateOrder ||
       !prevProfile.lastHeartbeatAt ||
       (now - prevProfile.lastHeartbeatAt > 60000);
 
@@ -705,12 +745,16 @@ class MailPulseStore {
         validRpRole || readingPane.userReplied || rpThreadHasUserReply
       );
 
+      let matchedRpInBatch = false;
       if (hasRpData) {
         for (const msg of messages) {
           if (!msg || typeof msg !== 'object') continue;
           const msgConvId = String(msg.convId || '').trim();
           const msgSubject = String(msg.subject || '').trim().toLowerCase();
           if ((rpConvId && msgConvId === rpConvId) || (!rpConvId && rpSubject && msgSubject === rpSubject)) {
+            if (watchingInbox && msgConvId) {
+              matchedRpInBatch = true;
+            }
             if (readingPane.bodyExcerpt && (!msg.bodyExcerpt || msg.bodyExcerpt.length < readingPane.bodyExcerpt.length)) {
               msg.bodyExcerpt = String(readingPane.bodyExcerpt).slice(0, 1500);
             }
@@ -733,7 +777,7 @@ class MailPulseStore {
         }
       }
       // Also enrich already-stored email if user opened it while not in the visible list batch
-      if (rpConvId) {
+      if (rpConvId && !matchedRpInBatch) {
         const directId = `${profileId}::${rpConvId}`;
         const existing = this.state.emails[directId];
         if (existing) {
@@ -1039,6 +1083,7 @@ class MailPulseStore {
           contentChanged ||
           replyState.bodyExpanded ||
           replyState.addressingChanged ||
+          replyState.senderChanged ||
           replyState.reopened ||
           replyState.clearedStaleReplied ||
           replyState.replyArrivedRaw
@@ -1059,6 +1104,7 @@ class MailPulseStore {
             ignoreRead,
             isTooOld,
             now,
+            precomputedLocal: replyState.replyLocal,
           });
           if (candidate) llmCandidates.push(candidate);
           changed = true;
@@ -1097,7 +1143,7 @@ class MailPulseStore {
 
     if (changed) {
       this._bumpVersion();
-    } else {
+    } else if (now - this._lastSavedAt >= 120_000) {
       // Persist heartbeat occasionally without bumping UI version unnecessarily
       this._scheduleSave();
     }
@@ -1221,8 +1267,9 @@ class MailPulseStore {
     }
     const dateOrderByProfile = {};
     for (const [pid, list] of Object.entries(activeByProfile)) {
-      const inferred = inferDateOrderFromMessages(list);
-      dateOrderByProfile[pid] = inferred || this.state.profiles[pid]?.dateOrder || 'MDY';
+      const profLocale = this.state.profiles[pid]?.localeDateOrder || 'MDY';
+      const inferred = inferDateOrderFromMessages(list, profLocale);
+      dateOrderByProfile[pid] = inferred || this.state.profiles[pid]?.dateOrder || profLocale;
       if (this.state.profiles[pid] && this.state.profiles[pid].dateOrder !== dateOrderByProfile[pid]) {
         this.state.profiles[pid].dateOrder = dateOrderByProfile[pid];
         changed = true;
@@ -1705,6 +1752,74 @@ class MailPulseStore {
       return false;
     }
     return true;
+  }
+
+  clearExpiredSnoozes(now = Date.now()) {
+    let count = 0;
+    for (const email of Object.values(this.state.emails)) {
+      if (email && email.status === 'active' && email.snoozedUntil && email.snoozedUntil <= now) {
+        email.snoozedUntil = null;
+        email.lastUpdatedAt = now;
+        count += 1;
+      }
+    }
+    if (count > 0) {
+      this._bumpVersion();
+    }
+    return count;
+  }
+
+  hasPendingTimeSensitiveUpdate(config = {}, now = Date.now()) {
+    const ignoreReadEmails = config?.ignoreReadEmails !== false;
+    const maxEmailAgeHours = config?.maxEmailAgeHours ?? 24;
+    const quietHours = isOutsideWorkdayQuietHours(config, now);
+    let pendingReplies = 0;
+
+    for (const email of Object.values(this.state.emails)) {
+      if (!email || email.status === 'done' || email.status === 'dismissed') continue;
+      if (email.replied && !email.boosted) continue;
+      if (email.snoozedUntil && email.snoozedUntil > now) continue;
+      if (!email.boosted && isEmailTooOld(email, maxEmailAgeHours, now)) continue;
+      if (email.isNoise && !email.boosted) continue;
+      if (ignoreReadEmails && !email.unread && !email.boosted) continue;
+
+      if (
+        email.status === 'active' &&
+        !email.replied &&
+        !email.pendingLlmTriage &&
+        email.isNewArrival &&
+        !email.newArrivalAcked
+      ) {
+        return true;
+      }
+
+      const isPassive = Boolean(email.isPassiveLoop && !email.boosted && !email.flagged);
+      const isActionable = Boolean(
+        !isPassive && (
+          email.needsReply ||
+          email.boosted ||
+          email.flagged ||
+          (email.unread && (email.priority === 'critical' || email.priority === 'high'))
+        )
+      );
+      if (!isActionable) continue;
+      pendingReplies += 1;
+
+      if (!quietHours && !email.pendingLlmTriage) {
+        const intervalMs = getIntervalMinutes(email.priority, email.boosted, config) * 60000;
+        if (!email.lastRemindedAt || (now - email.lastRemindedAt >= intervalMs)) {
+          return true;
+        }
+      }
+    }
+
+    if (config?.goals?.enabled !== false) {
+      const { scorecard } = computeGoalScorecard(this.state, pendingReplies, now);
+      if (evaluateGoalReminder(this.state.goalMeta, scorecard, config, now, 'ui')) {
+        return true;
+      }
+    }
+    return false;
   }
 
   getProfilesWithHealth(now = Date.now()) {

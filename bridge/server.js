@@ -14,7 +14,7 @@ const {
 const { MailPulseStore } = require('./store');
 const { analyzeEmailLocal, summarizeWithLlm, draftReplyWithLlm, testLlmConnection } = require('./summarizer');
 const { shouldNotifyTeams, sendTeamsNotification, sendTeamsGoalRecap } = require('./teams-notifier');
-const { evaluateGoalReminder } = require('./goals');
+const { evaluateGoalReminder, getLocalDateKey } = require('./goals');
 
 const BRIDGE_VERSION = '1.0.0';
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
@@ -454,6 +454,22 @@ function createBridgeServer(options = {}) {
         const desktopWidgetActive = isDesktopWidgetActive(now);
         const notificationOwnerProfileId = getElectedEdgeProfileId(now);
         const focusRequest = profileId ? store.consumeFocusRequest(profileId, now) : null;
+        if (
+          Number.isFinite(sinceVersion) &&
+          sinceVersion === store.state.version &&
+          !focusRequest &&
+          !store.hasPendingTimeSensitiveUpdate(config, now)
+        ) {
+          sendJson(res, 200, {
+            ok: true,
+            unchanged: true,
+            version: store.state.version,
+            desktopWidgetActive,
+            notificationOwnerProfileId,
+          });
+          return;
+        }
+
         const snapshot = store.getSnapshot(config, now);
 
         if (
@@ -834,6 +850,30 @@ function createBridgeServer(options = {}) {
     teamsTimer.unref();
   }
 
+  // Periodic maintenance for snooze expiries and local midnight rollover (every 60s)
+  let lastMaintenanceDateKey = getLocalDateKey(Date.now());
+  const maintenanceTimer = setInterval(() => {
+    const now = Date.now();
+    const expiredCount = store.clearExpiredSnoozes(now);
+    const currentDateKey = getLocalDateKey(now);
+    let dateRolledOver = false;
+    if (currentDateKey !== lastMaintenanceDateKey) {
+      lastMaintenanceDateKey = currentDateKey;
+      dateRolledOver = true;
+      store.bumpVersion();
+    }
+    if (expiredCount > 0 || dateRolledOver) {
+      broadcastSse('update', {
+        version: store.state.version,
+        snoozesExpired: expiredCount,
+        dateRolledOver,
+      });
+    }
+  }, 60000);
+  if (typeof maintenanceTimer.unref === 'function') {
+    maintenanceTimer.unref();
+  }
+
   function start() {
     return new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -855,6 +895,7 @@ function createBridgeServer(options = {}) {
     llmQueue.length = 0;
     clearInterval(keepaliveTimer);
     clearInterval(teamsTimer);
+    clearInterval(maintenanceTimer);
     for (const res of sseClients) {
       try {
         res.end();

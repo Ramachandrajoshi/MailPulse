@@ -621,3 +621,135 @@ test('hasBoldHeaderSpan caches fontWeight lookups by CSS class across rows and p
     globalThis.window = prevWindow;
   }
 });
+
+test('extractReadingPane handles short previews (<15 chars), strips external banners, and avoids innerText', () => {
+  const mkNoInnerTextBody = (text) => {
+    const node = el('div', { 'aria-label': 'Message body', role: 'document' }, [text]);
+    Object.defineProperty(node, 'innerText', {
+      get() {
+        throw new Error('innerText must not be accessed inside extractReadingPane');
+      },
+    });
+    return node;
+  };
+
+  const doc = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { role: 'listbox', 'aria-label': 'Message list' }, [
+      el('div', { role: 'option', 'aria-selected': 'true', 'data-convid': 'conv-short' }, [
+        el('span', {}, ['Vendor VP']),
+        el('span', {}, ['RE: PO']),
+        el('span', {}, ['2:05 PM']),
+        el('span', {}, ['[EXTERNAL] Approved']),
+      ]),
+    ]),
+    el('div', { 'aria-label': 'Reading Pane' }, [
+      el('div', { role: 'heading', 'aria-level': '2' }, ['RE: PO']),
+      el('div', { class: 'msg-card' }, [
+        mkNoInnerTextBody('CAUTION: This email originated from outside of the organization. Do not click links. Approved'),
+      ]),
+      el('div', { class: 'msg-card' }, [
+        mkNoInnerTextBody('Earlier message asking for purchase order approval before Friday.'),
+      ]),
+    ]),
+  ]);
+
+  const pane = extractReadingPane(doc);
+  assert.ok(pane);
+  assert.equal(pane.convId, 'conv-short');
+  assert.ok(pane.latestBodyExcerpt.includes('Approved'));
+  assert.ok(pane.threadContext.includes('Earlier message asking for purchase order approval'));
+});
+
+test('extractReadingPane handles newest-on-top threads via timestamps, expanded state, and pulls earlier turns for threadContext', () => {
+  // Case 1: Preview misses (image-only reply), header timestamps identify index 0 as newest
+  const docByTs = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { role: 'listbox', 'aria-label': 'Message list' }, [
+      el('div', { role: 'option', 'aria-selected': 'true', 'data-convid': 'conv-newest-top' }, [
+        el('span', {}, ['Alice']),
+        el('span', {}, ['Design review']),
+        el('span', {}, ['4:00 PM']),
+        el('span', {}, ['[image]']),
+      ]),
+    ]),
+    el('div', { 'aria-label': 'Reading Pane' }, [
+      el('div', { role: 'heading', 'aria-level': '2' }, ['Design review']),
+      el('div', { class: 'msg-card' }, [
+        el('time', { datetime: '2026-12-30T16:00:00Z' }, ['4:00 PM']),
+        el('div', { 'aria-label': 'Message body', role: 'document' }, ['Newest reply at top confirming final layout.']),
+      ]),
+      el('div', { class: 'msg-card' }, [
+        el('time', { datetime: '2026-12-30T15:00:00Z' }, ['3:00 PM']),
+        el('div', { 'aria-label': 'Message body', role: 'document' }, ['Middle reply discussing color contrast.']),
+      ]),
+      el('div', { class: 'msg-card' }, [
+        el('time', { datetime: '2026-12-30T14:00:00Z' }, ['2:00 PM']),
+        el('div', { 'aria-label': 'Message body', role: 'document' }, ['Oldest message kicking off design review.']),
+      ]),
+    ]),
+  ]);
+
+  const paneTs = extractReadingPane(docByTs);
+  assert.ok(paneTs);
+  assert.ok(paneTs.latestBodyExcerpt.includes('Newest reply at top'));
+  assert.ok(paneTs.threadContext.includes('Middle reply discussing color contrast'));
+  assert.ok(paneTs.threadContext.includes('Oldest message kicking off design review'));
+
+  // Case 2: Middle message selected in newest-first thread -> threadContext pulls OLDER turn (index 2), NOT newer (index 0)
+  const docMid = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { role: 'listbox', 'aria-label': 'Message list' }, [
+      el('div', { role: 'option', 'aria-selected': 'true', 'data-convid': 'conv-mid' }, [
+        el('span', {}, ['Alice']),
+        el('span', {}, ['Design review']),
+        el('span', {}, ['3:00 PM']),
+        el('span', {}, ['Middle reply discussing']),
+      ]),
+    ]),
+    el('div', { 'aria-label': 'Reading Pane' }, [
+      el('div', { role: 'heading', 'aria-level': '2' }, ['Design review']),
+      el('div', { class: 'msg-card' }, [
+        el('time', { datetime: '2026-12-30T16:00:00Z' }, ['4:00 PM']),
+        el('div', { 'aria-label': 'Message body', role: 'document' }, ['Newest reply at top confirming final layout.']),
+      ]),
+      el('div', { class: 'msg-card' }, [
+        el('time', { datetime: '2026-12-30T15:00:00Z' }, ['3:00 PM']),
+        el('div', { 'aria-label': 'Message body', role: 'document' }, ['Middle reply discussing color contrast.']),
+      ]),
+      el('div', { class: 'msg-card' }, [
+        el('time', { datetime: '2026-12-30T14:00:00Z' }, ['2:00 PM']),
+        el('div', { 'aria-label': 'Message body', role: 'document' }, ['Oldest message kicking off design review.']),
+      ]),
+    ]),
+  ]);
+
+  const paneMid = extractReadingPane(docMid);
+  assert.ok(paneMid);
+  assert.ok(paneMid.latestBodyExcerpt.includes('Middle reply discussing color contrast'));
+  assert.ok(paneMid.threadContext.includes('Oldest message kicking off design review'));
+  assert.ok(!paneMid.threadContext.includes('Newest reply at top'), 'threadContext must pull earlier turns, not newer ones');
+
+  // Case 3: No matching snippet and no timestamps -> picks explicitly expanded container
+  const docExpanded = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { role: 'listbox', 'aria-label': 'Message list' }, [
+      el('div', { role: 'option', 'aria-selected': 'true', 'data-convid': 'conv-exp' }, [
+        el('span', {}, ['Alice']),
+        el('span', {}, ['Check attachment']),
+        el('span', {}, ['5:00 PM']),
+        el('span', {}, ['[img]']),
+      ]),
+    ]),
+    el('div', { 'aria-label': 'Reading Pane' }, [
+      el('div', { role: 'heading', 'aria-level': '2' }, ['Check attachment']),
+      el('div', { class: 'msg-card', 'aria-expanded': 'true' }, [
+        el('div', { 'aria-label': 'Message body', role: 'document' }, ['Expanded latest turn inside newest-on-top thread.']),
+      ]),
+      el('div', { class: 'msg-card', 'aria-expanded': 'false' }, [
+        el('div', { 'aria-label': 'Message body', role: 'document' }, ['Collapsed earlier turn at bottom.']),
+      ]),
+    ]),
+  ]);
+
+  const paneExp = extractReadingPane(docExpanded);
+  assert.ok(paneExp);
+  assert.ok(paneExp.latestBodyExcerpt.includes('Expanded latest turn'));
+  assert.ok(paneExp.threadContext.includes('Collapsed earlier turn'));
+});

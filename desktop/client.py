@@ -82,11 +82,13 @@ def format_received_time(email: dict[str, Any]) -> str:
     return str(email.get("receivedDisplay") or email.get("timeText") or "").strip()
 
 
-def format_card_time(email: dict[str, Any], mode: str) -> str:
+def format_card_time(email: dict[str, Any], mode: str, now_ms: float | None = None) -> str:
     if mode == "snoozed" and email.get("snoozedUntil"):
-        return format_snooze_remaining(email.get("snoozedUntil"))
-    wait = format_wait(email.get("waitingMinutes"))
+        return format_snooze_remaining(email.get("snoozedUntil"), now_ms=now_ms)
     recv = format_received_time(email)
+    if email.get("hasExactTime") is False:
+        return recv or f"~{format_wait(email.get('waitingMinutes'))}"
+    wait = format_wait(email.get("waitingMinutes"))
     return f"{recv} · {wait}" if recv else wait
 
 

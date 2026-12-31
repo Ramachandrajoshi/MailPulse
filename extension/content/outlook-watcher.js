@@ -23,6 +23,17 @@
   const PERIODIC_MS = 20000;
   const MAX_ROWS = 40;
 
+  const localeDateOrder = (() => {
+    try {
+      const parts = new Intl.DateTimeFormat().formatToParts(new Date(2026, 0, 25));
+      const dayIdx = parts.findIndex((p) => p.type === 'day');
+      const monthIdx = parts.findIndex((p) => p.type === 'month');
+      return dayIdx !== -1 && monthIdx !== -1 && dayIdx < monthIdx ? 'DMY' : 'MDY';
+    } catch {
+      return 'MDY';
+    }
+  })();
+
   let observer = null;
   let observedRoot = null;
   let periodicTimer = null;
@@ -31,6 +42,28 @@
   let deferredWhileComposing = false;
   let lastPayloadSig = '';
   let lastHeartbeatAt = 0;
+  let lastReadingPaneSig = '';
+  let lastReadingPane = null;
+
+  function computeReadingPaneSig(doc) {
+    const pane =
+      doc.querySelector('[aria-label*="Reading Pane" i]') ||
+      doc.querySelector('[data-app-section="ReadingPane"]') ||
+      doc.querySelector('[role="main"] [role="document"]');
+    if (!pane) return 'none';
+    const selectedRow =
+      doc.querySelector('[data-convid][aria-selected="true"]') ||
+      doc.querySelector('[role="option"][aria-selected="true"][data-convid]') ||
+      doc.querySelector('[role="listbox"] [role="option"][aria-selected="true"]');
+    const convId = selectedRow ? String(selectedRow.getAttribute('data-convid') || '').trim() : '';
+    const selKey = convId || (selectedRow ? String(selectedRow.getAttribute('aria-label') || '').slice(0, 60) : '');
+    const textLen = String(pane.textContent || '').length;
+    const childCount = pane.childElementCount ?? (pane.children ? pane.children.length : 0);
+    const bodyCount = typeof pane.querySelectorAll === 'function'
+      ? pane.querySelectorAll('[aria-label="Message body" i], [role="document"]').length
+      : 0;
+    return `${selKey}|${textLen}|${childCount}|${bodyCount}`;
+  }
 
   function findObserveRoot() {
     return (
@@ -167,7 +200,20 @@
     const folderInfo = P.detectActiveFolder(document);
     const accountInfo = P.detectAccountInfo(document);
     const messages = folderInfo.isInboxLike ? P.extractMessagesFromDocument(document, MAX_ROWS) : [];
-    const readingPane = folderInfo.isInboxLike ? P.extractReadingPane(document) : null;
+    let readingPane = null;
+    if (folderInfo.isInboxLike) {
+      const rpSig = computeReadingPaneSig(document);
+      if (!force && rpSig === lastReadingPaneSig) {
+        readingPane = lastReadingPane;
+      } else {
+        readingPane = rpSig === 'none' ? null : P.extractReadingPane(document);
+        lastReadingPaneSig = rpSig;
+        lastReadingPane = readingPane;
+      }
+    } else {
+      lastReadingPaneSig = '';
+      lastReadingPane = null;
+    }
 
     // Lightweight signature to avoid spamming identical DOM scans every 1.5s
     const sig = [
@@ -208,6 +254,7 @@
         watchingInbox: folderInfo.isInboxLike,
         accountEmail: accountInfo.accountEmail,
         accountName: accountInfo.accountName,
+        localeDateOrder,
         messages,
         readingPane,
         scannedAt: now,

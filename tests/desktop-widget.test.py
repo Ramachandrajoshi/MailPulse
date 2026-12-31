@@ -49,6 +49,21 @@ class DesktopWidgetHelpersTest(unittest.TestCase):
         self.assertEqual(widget.format_urgency_reason(email), "High importance · Direct question / request")
         self.assertEqual(widget.format_urgency_reason({"reasons": ["VIP", "Keyword: urgent"]}), "VIP · Keyword: urgent")
 
+        # When hasExactTime is False, avoid misleading minute waits derived from noon defaults
+        inexact = {
+            "receivedDisplay": "Yesterday",
+            "hasExactTime": False,
+            "waitingMinutes": 20 * 60,
+        }
+        self.assertEqual(widget.format_card_time(inexact, "active"), "Yesterday")
+        inexact_no_recv = {
+            "receivedDisplay": "",
+            "timeText": "",
+            "hasExactTime": False,
+            "waitingMinutes": 24 * 60,
+        }
+        self.assertEqual(widget.format_card_time(inexact_no_recv, "active"), "~1d")
+
     def test_format_snooze_remaining(self) -> None:
         now_ms = 1_700_000_000_000.0
         self.assertEqual(widget.format_snooze_remaining(now_ms + 15 * 60_000, now_ms=now_ms), "in 15m")
@@ -871,6 +886,7 @@ class SettingsWindowTest(unittest.TestCase):
             "urgentKeywords": ["outage"],
             "ignoredSenders": ["spam@example.com"],
             "reminderIntervals": {"critical": 10, "high": 25},
+            "pauseRemindersOutsideWorkday": True,
             "teams": {
                 "enabled": True,
                 "hasWebhookUrl": True,
@@ -949,6 +965,11 @@ class SettingsWindowTest(unittest.TestCase):
                 self.assertEqual(payload["summarizer"]["provider"], "ollama")
                 self.assertNotIn("apiKey", payload["summarizer"])
                 self.assertEqual(payload["goals"]["endOfDayTime"], "18:00")
+                self.assertIs(win.vars["pause_outside_workday"].get(), True)
+                self.assertIs(payload["pauseRemindersOutsideWorkday"], True)
+                win.vars["pause_outside_workday"].set(False)
+                self.assertIs(win.build_payload()["pauseRemindersOutsideWorkday"], False)
+                win.vars["pause_outside_workday"].set(True)
 
                 win._test_llm()
                 pump(lambda: "42 ms" in win.llm_status.cget("text"))
@@ -981,6 +1002,38 @@ class SettingsWindowTest(unittest.TestCase):
             first = app._settings_window
             app._open_settings()
             self.assertIs(app._settings_window, first)
+        finally:
+            app.quit_app()
+
+
+class RelativeTimeTickTest(unittest.TestCase):
+    def test_relative_time_tick_updates_waiting_minutes_and_dnd_expiry_in_place(self) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        client = widget.BridgeClient(Path(tempfile.gettempdir()) / "nonexistent-mailpulse-cfg.json")
+        app = widget.MailPulseDesktopWidget(root, client, smoke_test=False, start_poller=False)
+        try:
+            t0 = 1_700_000_000_000.0
+            st = _sample_state(version=1, waiting_minutes=5)
+            st["emails"][0]["receivedAt"] = t0 - 5 * 60_000
+            st["emails"][0]["receivedDisplay"] = "Today, 3:00 PM"
+            st["emails"][0]["hasExactTime"] = True
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st})
+            app._toggle_expand(True)
+            app.dnd_until_ms = int(t0 + 10 * 60_000)
+            app._update_dnd_button(now_ms=t0)
+            self.assertEqual(app._dnd_btn.cget("text"), "DND 10m")
+
+            outer_id = str(app._email_card_refs["p1::c1"]["outer"])
+            app._refresh_relative_times(now_ms=t0 + 2 * 60_000)
+            self.assertEqual(str(app._email_card_refs["p1::c1"]["outer"]), outer_id)
+            self.assertEqual(app._email_card_refs["p1::c1"]["time_lbl"].cget("text"), "Today, 3:00 PM · 7m")
+            self.assertEqual(app._dnd_btn.cget("text"), "DND 8m")
+
+            # Past DND expiry clears dnd_until_ms and resets button text
+            app._refresh_relative_times(now_ms=t0 + 11 * 60_000)
+            self.assertIsNone(app.dnd_until_ms)
+            self.assertEqual(app._dnd_btn.cget("text"), "Mute")
         finally:
             app.quit_app()
 
