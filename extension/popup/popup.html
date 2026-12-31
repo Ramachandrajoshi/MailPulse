@@ -19,13 +19,12 @@
   </header>
 
   <nav class="tabs">
-    <button class="tab active" data-tab="profile">Status &amp; Profile</button>
-    <button class="tab" data-tab="ai">AI &amp; Priority</button>
+    <button class="tab active" data-tab="profile">This Profile</button>
     <button class="tab" data-tab="guide">Setup Guide</button>
   </nav>
 
   <main class="content">
-    <!-- Tab 1: Status & Profile -->
+    <!-- Tab 1: This Profile -->
     <section id="tab-profile" class="panel active">
       <div class="status-box" id="outlookStatusBox">
         <div class="status-row">
@@ -52,6 +51,11 @@
       <div class="field">
         <label for="profileName">Profile Name (shown on cards)</label>
         <input id="profileName" type="text" placeholder="e.g. Client A, Work, Personal" maxlength="40" />
+      </div>
+
+      <div class="field">
+        <label for="accountNameOverride">Account Name Override (optional)</label>
+        <input id="accountNameOverride" type="text" placeholder="e.g. Alex Johnson (if hidden by Outlook)" maxlength="80" />
       </div>
 
       <div class="field">
@@ -88,184 +92,29 @@
           <input id="desktopNotifications" type="checkbox" checked />
           <span>Desktop reminder notifications</span>
         </label>
+        <label class="toggle">
+          <input id="notifyWhenWidgetActive" type="checkbox" />
+          <span>Also show Edge notifications when Desktop Widget is running</span>
+        </label>
       </div>
 
       <div id="profileMsg" class="msg"></div>
+
+      <div class="global-card" id="globalSummary">
+        <div class="card-title">Global bridge settings</div>
+        <div class="status-row">
+          <span class="label">AI provider</span>
+          <span id="globalProvider" class="value">—</span>
+        </div>
+        <div class="status-row">
+          <span class="label">Teams alerts</span>
+          <span id="globalTeams" class="value">—</span>
+        </div>
+        <p class="hint">Manage AI, Teams, VIPs &amp; Daily Goals in the MailPulse Desktop Widget (⚙).</p>
+      </div>
     </section>
 
-    <!-- Tab 2: AI & Priority -->
-    <section id="tab-ai" class="panel">
-      <p class="hint">These settings are stored in your local bridge and apply across <strong>all</strong> connected Edge profiles.</p>
-
-      <div class="field">
-        <label for="llmProvider">Summarizer Engine</label>
-        <select id="llmProvider">
-          <option value="local">Local Heuristic (Fast, 100% Offline)</option>
-          <option value="ollama">Ollama (Local LLM on this PC)</option>
-          <option value="gemini">Google Gemini API</option>
-          <option value="openai">OpenAI / Compatible API</option>
-        </select>
-      </div>
-
-      <div id="llmFields" class="llm-fields">
-        <div class="field" id="baseUrlField">
-          <label for="llmBaseUrl">Endpoint Base URL</label>
-          <input id="llmBaseUrl" type="text" placeholder="http://127.0.0.1:11434" />
-        </div>
-
-        <div class="field">
-          <label for="llmModel">Model Name</label>
-          <input id="llmModel" type="text" placeholder="llama3.2" />
-        </div>
-
-        <div class="field" id="apiKeyField">
-          <label for="llmApiKey">API Key <span id="apiKeyStatus" class="muted"></span></label>
-          <div class="input-row">
-            <input id="llmApiKey" type="password" placeholder="Leave blank to keep existing key" autocomplete="off" />
-            <button id="clearApiKeyBtn" class="btn secondary compact" type="button">Clear</button>
-          </div>
-        </div>
-
-        <div class="field">
-          <label for="minScoreForLlm">Min heuristic score for AI (0–100)</label>
-          <input id="minScoreForLlm" type="number" min="0" max="100" value="30" />
-        </div>
-      </div>
-
-      <div class="divider"></div>
-
-      <div class="field">
-        <label for="userRoleContext">Your Role &amp; Focus (guides AI triage)</label>
-        <textarea id="userRoleContext" rows="3" placeholder="e.g. Prioritize direct client emails, project queries, approvals, and official requests from colleagues."></textarea>
-      </div>
-
-      <div class="field">
-        <label for="userAliases">Your Names / Nicknames (comma separated)</label>
-        <input id="userAliases" type="text" placeholder="e.g. Alex, Alexander, AJ" />
-      </div>
-
-      <div class="field">
-        <label for="userEmails">Your Email Addresses (all accounts, comma separated)</label>
-        <input id="userEmails" type="text" placeholder="e.g. you@work.com, you@client.com" />
-      </div>
-
-      <label class="toggle" style="margin-bottom:9px">
-        <input id="treatCcAsFyi" type="checkbox" checked />
-        <span>Treat CC &amp; other-addressed emails as FYI unless mentioned</span>
-      </label>
-
-      <label class="toggle" style="margin-bottom:9px">
-        <input id="filterNoise" type="checkbox" checked />
-        <span>Auto-filter Promotions, Teams, Ads &amp; System Notices</span>
-      </label>
-
-      <label class="toggle" style="margin-bottom:9px">
-        <input id="ignoreReadEmails" type="checkbox" checked />
-        <span>Ignore already-read emails (only alert on unread)</span>
-      </label>
-
-      <div class="field">
-        <label for="maxEmailAgeHours">Ignore emails older than (hours)</label>
-        <input id="maxEmailAgeHours" type="number" min="1" max="720" value="24" />
-      </div>
-
-      <div class="field">
-        <label for="vipSenders">VIP Senders (always notify — comma separated)</label>
-        <textarea id="vipSenders" rows="2" placeholder="ceo@client.com, @vipdomain.com, Alex"></textarea>
-      </div>
-
-      <div class="field">
-        <label for="ignoredSenders">Muted / Ignored Senders (comma separated)</label>
-        <textarea id="ignoredSenders" rows="2" placeholder="newsletter@example.com, promo.domain.com"></textarea>
-      </div>
-
-      <div class="field">
-        <label for="urgentKeywords">Extra Urgent Keywords (comma separated)</label>
-        <textarea id="urgentKeywords" rows="2" placeholder="invoice, contract, production, go-live"></textarea>
-      </div>
-
-      <div class="two-col">
-        <div class="field">
-          <label for="critInterval">Urgent remind (min)</label>
-          <input id="critInterval" type="number" min="1" max="1440" value="15" />
-        </div>
-        <div class="field">
-          <label for="highInterval">High remind (min)</label>
-          <input id="highInterval" type="number" min="1" max="1440" value="30" />
-        </div>
-      </div>
-
-      <div class="divider"></div>
-
-      <label class="toggle" style="margin-bottom:8px">
-        <input id="teamsEnabled" type="checkbox" />
-        <span><strong>Send important alerts to Microsoft Teams chat</strong></span>
-      </label>
-
-      <div class="field">
-        <label for="teamsWebhookUrl">Teams Workflow Webhook URL <span id="teamsUrlStatus" class="muted"></span></label>
-        <div class="input-row">
-          <input id="teamsWebhookUrl" type="password" placeholder="Leave blank to keep saved URL" autocomplete="off" />
-          <button id="clearWebhookBtn" class="btn secondary compact" type="button">Clear</button>
-        </div>
-      </div>
-
-      <div class="two-col">
-        <div class="field">
-          <label for="teamsMinPriority">Send to Teams for</label>
-          <select id="teamsMinPriority">
-            <option value="needs_reply">Needs Reply (Urgent &amp; High)</option>
-            <option value="critical">Urgent / Critical only</option>
-            <option value="all_work">All work emails</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="teamsPayloadFormat">Payload format</label>
-          <select id="teamsPayloadFormat">
-            <option value="adaptive_card">Adaptive Card</option>
-            <option value="simple_json">Simple JSON</option>
-          </select>
-        </div>
-      </div>
-
-      <label class="toggle" style="margin-bottom:8px">
-        <input id="teamsRepeatReminders" type="checkbox" />
-        <span>Repeat in Teams on reminder cadence</span>
-      </label>
-
-      <div class="divider"></div>
-
-      <label class="toggle" style="margin-bottom:8px">
-        <input id="goalsEnabled" type="checkbox" checked />
-        <span><strong>Enable daily goal check-ins &amp; EOD recap</strong></span>
-      </label>
-
-      <div class="two-col">
-        <div class="field">
-          <label for="goalsInterval">Check-in every (min)</label>
-          <input id="goalsInterval" type="number" min="15" max="720" value="120" />
-        </div>
-        <div class="field">
-          <label for="goalsEodTime">EOD recap (HH:MM)</label>
-          <input id="goalsEodTime" type="text" placeholder="17:30" value="17:30" />
-        </div>
-      </div>
-
-      <label class="toggle" style="margin-bottom:8px">
-        <input id="goalsSendToTeams" type="checkbox" checked />
-        <span>Send goal check-ins &amp; EOD recap to Teams</span>
-      </label>
-
-      <div class="btn-row">
-        <button id="testLlmBtn" class="btn secondary" type="button">Test AI</button>
-        <button id="testTeamsBtn" class="btn secondary" type="button">Test Teams</button>
-        <button id="saveAiBtn" class="btn primary" type="button">Save</button>
-      </div>
-
-      <div id="aiMsg" class="msg"></div>
-    </section>
-
-    <!-- Tab 3: Setup Guide -->
+    <!-- Tab 2: Setup Guide -->
     <section id="tab-guide" class="panel">
       <ol class="guide">
         <li>
@@ -278,7 +127,7 @@
         </li>
         <li>
           <strong>Connect &amp; color-code each profile</strong><br />
-          In each Edge profile, click MailPulse → <em>Status &amp; Profile</em> → paste the Pairing Token → give it a short name &amp; color (e.g., <em>Client A</em>, <em>Client B</em>, <em>Personal</em>).
+          In each Edge profile, click MailPulse → <em>This Profile</em> → paste the Pairing Token → give it a short name &amp; color (e.g., <em>Client A</em>, <em>Client B</em>, <em>Personal</em>).
         </li>
         <li>
           <strong>Prevent Edge from sleeping Outlook tabs</strong><br />
@@ -293,7 +142,7 @@
         </li>
       </ol>
       <div class="privacy-note">
-        <strong>100% private:</strong> No customer tenant permissions, no OAuth apps, no Graph API, and no tracking. Your data stays on <code>127.0.0.1</code> unless you explicitly enable Gemini or OpenAI in the AI tab.
+        <strong>100% private:</strong> No customer tenant permissions, no OAuth apps, no Graph API, and no tracking. Your data stays on <code>127.0.0.1</code> unless you explicitly enable Gemini or OpenAI in the Desktop Widget settings (⚙).
       </div>
     </section>
   </main>

@@ -555,6 +555,18 @@ class BridgeClient:
     def ack_goal_reminder(self, kind: str = "checkin") -> dict[str, Any]:
         return self._request("POST", "/api/goals/ack", body={"kind": kind})
 
+    def get_settings(self) -> dict[str, Any]:
+        return self._request("GET", "/api/settings", dedicated=True)
+
+    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("PUT", "/api/settings", body=dict(payload or {}))
+
+    def test_teams(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._request("POST", "/api/teams/test", body=dict(payload or {}), timeout_sec=15.0)
+
+    def test_llm(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._request("POST", "/api/llm/test", body=dict(payload or {}), timeout_sec=20.0)
+
 
 # ---------------------------------------------------------------------------
 # Windows integration (DPI, Win11 rounded corners, work area, mutex)

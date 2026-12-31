@@ -60,12 +60,26 @@ Repeat these steps inside **each** Edge profile that has an Outlook mailbox:
 ### 3. Connect & Color-Code Each Profile
 
 1. Click the **MailPulse** icon in the Edge toolbar (pin it if helpful).
-2. In **Status & Profile**:
+2. In **This Profile**:
    - Paste the **Pairing Token** from step 1.
    - Give the profile a clear **Profile Name** (e.g., `Client A`, `Client B`, `Personal`).
    - Pick a **Profile Color** so cards are instantly recognizable.
    - Click **Test Connection**, then **Save Profile**.
 3. Open (and pin) your Outlook Web tab in that profile.
+
+---
+
+## Configuration: Where Settings Live
+
+MailPulse cleanly separates **global** settings from **per-profile** pairing:
+
+- **Global / bridge-wide settings → Desktop Widget (`⚙`)**:
+  Click the **`⚙`** icon in the MailPulse Desktop Widget drawer header (or **Settings…** in the pill right-click / system tray menu) to open the centralized Settings window with 3 tabs:
+  - **AI & Triage**: AI provider (`local` / `ollama` / `gemini` / `openai`), Base URL, Model, API Key, Min Score for LLM, Max Email Age, noise/read/CC toggles, role context, aliases, emails, VIP senders, urgent keywords, ignored senders, and **Test AI**.
+  - **Teams & Alerts**: Microsoft Teams webhook URL, minimum priority, payload format, repeat reminders, **Test Teams Alert**, and Critical/High reminder intervals.
+  - **Goals & Profiles**: Daily goals check-in interval, workday hours, EOD recap time (`HH:MM`), Teams recap toggle, read-only **Connected Profiles** list, and **Copy Pairing Token**.
+- **Per-profile & tab settings → Edge Extension popup (`This Profile`)**:
+  Profile Name, Profile Color, Account Name/Email overrides, Bridge URL, Pairing Token, notification toggles, and **Scan Outlook Now**. The popup also shows a compact read-only summary of the active AI provider and Teams status.
 
 ---
 
@@ -100,7 +114,7 @@ If a profile stops sending heartbeats for >90 seconds, MailPulse shows a `sleepi
   - **Ollama (local LLM)**: Nothing leaves your PC (`http://127.0.0.1:11434`, e.g., `llama3.2`).
   - **Google Gemini API**: Bring your own API key (`gemini-2.5-flash`).
   - **OpenAI / Compatible API**: Bring your own key (`gpt-4o-mini` or compatible endpoint).
-  Configure under the popup's **AI & Priority** tab (applies globally across all connected profiles; API keys are masked when read back).
+  Configure in the **Desktop Widget (`⚙` → AI & Triage)**; applies globally across all connected profiles, and API keys are masked when read back.
 
 ---
 
@@ -120,11 +134,11 @@ Receive important work email summaries directly in your **Microsoft Teams chat**
 
 1. In Teams, open **Workflows** → create **"Post to a chat when a webhook request is received"** (recipient: your email, *Who can trigger*: **Anyone**).
 2. Copy the generated `https://...` HTTP POST URL.
-3. Open the MailPulse Edge popup → **AI & Priority** tab → **Microsoft Teams Chat Alerts**:
+3. Open the MailPulse **Desktop Widget (`⚙`)** → **Teams & Alerts** tab:
    - Check **Send important alerts to Microsoft Teams chat**.
    - Paste the **Teams Workflow Webhook URL**.
    - Choose **Needs Reply (Urgent & High)** (default), **Urgent / Critical only**, or **All work emails**.
-   - Click **Test Teams** to confirm a card arrives in your chat, then click **Save**.
+   - Click **Test Teams Alert** to confirm a card arrives in your chat, then click **Save Settings**.
 
 The webhook URL is stored only locally in `bridge/data/config.json` and is masked when read back via the API.
 

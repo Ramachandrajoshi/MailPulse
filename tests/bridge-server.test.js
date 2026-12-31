@@ -796,3 +796,147 @@ test('draft-reply endpoint, clearApiKey/clearWebhookUrl flags, and /api/shutdown
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('POST /api/llm/test: local, mocked providers with preview merge, and error case', async () => {
+  const dir = makeTempDir();
+  const recorded = [];
+  let failOllama = false;
+
+  const mockFetch = async (url, opts) => {
+    recorded.push({
+      url: String(url),
+      headers: opts?.headers || {},
+      body: opts?.body ? JSON.parse(opts.body) : null,
+    });
+    if (String(url).includes('/api/chat')) {
+      if (failOllama) {
+        return { ok: false, status: 500, async text() { return 'Ollama crashed'; } };
+      }
+      return {
+        ok: true,
+        async json() {
+          return { message: { content: '{"ok":true}' } };
+        },
+      };
+    }
+    if (String(url).includes('generativelanguage.googleapis.com')) {
+      return {
+        ok: true,
+        async json() {
+          return { candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }] };
+        },
+      };
+    }
+    if (String(url).includes('/chat/completions')) {
+      return {
+        ok: true,
+        async json() {
+          return { choices: [{ message: { content: '{"ok":true}' } }] };
+        },
+      };
+    }
+    return { ok: false, status: 404, async text() { return 'unexpected'; } };
+  };
+
+  const bridge = createBridgeServer({ dataDir: dir, host: '127.0.0.1', port: 0, fetchImpl: mockFetch });
+  const { host, port, token } = await bridge.start();
+  const base = `http://${host}:${port}`;
+  const headers = { 'Content-Type': 'application/json', 'X-MailPulse-Token': token };
+
+  try {
+    // 1. Missing token rejected with 401
+    const unauth = await fetch(`${base}/api/llm/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unauth.status, 401);
+
+    // 2. Local mode returns immediate offline success with zero fetch calls
+    const localRes = await (await fetch(`${base}/api/llm/test`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    })).json();
+    assert.equal(localRes.ok, true);
+    assert.equal(localRes.provider, 'local');
+    assert.equal(localRes.message, 'Local heuristic mode active (offline).');
+    assert.equal(recorded.length, 0);
+
+    // 3. Unsaved Ollama preview works and does not persist to config
+    const ollamaRes = await (await fetch(`${base}/api/llm/test`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        summarizer: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', model: 'llama3.2' },
+      }),
+    })).json();
+    assert.equal(ollamaRes.ok, true);
+    assert.equal(ollamaRes.provider, 'ollama');
+    assert.equal(ollamaRes.model, 'llama3.2');
+    assert.equal(typeof ollamaRes.latencyMs, 'number');
+    assert.equal(ollamaRes.error, null);
+    assert.equal(recorded[0].url, 'http://127.0.0.1:11434/api/chat');
+
+    const settingsAfterOllama = await (await fetch(`${base}/api/settings`, { headers })).json();
+    assert.equal(settingsAfterOllama.settings.summarizer.provider, 'local');
+
+    // 4. Saved Gemini apiKey is preserved when omitted from preview body
+    await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ summarizer: { provider: 'gemini', apiKey: 'gm-secret-1234', model: 'gemini-2.5-flash' } }),
+    });
+    const geminiRes = await (await fetch(`${base}/api/llm/test`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ summarizer: { provider: 'gemini', model: 'gemini-2.5-flash' } }),
+    })).json();
+    assert.equal(geminiRes.ok, true);
+    assert.equal(geminiRes.provider, 'gemini');
+    assert.equal(recorded[1].headers['x-goog-api-key'], 'gm-secret-1234');
+
+    // 5. OpenAI preview uses unsaved apiKey without overwriting saved key
+    const openaiRes = await (await fetch(`${base}/api/llm/test`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        summarizer: { provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', apiKey: 'sk-preview-9999' },
+      }),
+    })).json();
+    assert.equal(openaiRes.ok, true);
+    assert.equal(openaiRes.provider, 'openai');
+    assert.equal(recorded[2].headers.Authorization, 'Bearer sk-preview-9999');
+
+    const settingsAfterPreview = await (await fetch(`${base}/api/settings`, { headers })).json();
+    assert.equal(settingsAfterPreview.settings.summarizer.apiKeyMasked, '****1234');
+
+    // 6. Provider error case returns HTTP 200 with ok: false and error message
+    failOllama = true;
+    const failResp = await fetch(`${base}/api/llm/test`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        summarizer: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', model: 'llama3.2' },
+      }),
+    });
+    assert.equal(failResp.status, 200);
+    const failBody = await failResp.json();
+    assert.equal(failBody.ok, false);
+    assert.equal(failBody.provider, 'ollama');
+    assert.match(failBody.error, /Ollama HTTP 500/);
+
+    // 7. POST /api/teams/test alias responds with HTTP 200 and boolean ok
+    const teamsResp = await fetch(`${base}/api/teams/test`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(teamsResp.status, 200);
+    const teamsBody = await teamsResp.json();
+    assert.equal(typeof teamsBody.ok, 'boolean');
+  } finally {
+    await bridge.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

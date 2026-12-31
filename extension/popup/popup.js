@@ -4,8 +4,6 @@
 (function () {
   const C = MailPulseConstants;
   let selectedColor = C.PROFILE_COLORS[0].hex;
-  let clearApiKeyRequested = false;
-  let clearWebhookRequested = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -58,58 +56,19 @@
     }
   }
 
-  function updateLlmVisibility() {
-    const provider = $('llmProvider').value;
-    const fields = $('llmFields');
-    const baseUrlField = $('baseUrlField');
-    const apiKeyField = $('apiKeyField');
-    const modelInput = $('llmModel');
-    const baseUrlInput = $('llmBaseUrl');
-
-    if (provider === 'local') {
-      fields.classList.add('hidden');
-      return;
-    }
-    fields.classList.remove('hidden');
-
-    if (provider === 'ollama') {
-      baseUrlField.style.display = 'block';
-      apiKeyField.style.display = 'none';
-      if (!baseUrlInput.value || baseUrlInput.value.includes('api.openai.com')) {
-        baseUrlInput.value = 'http://127.0.0.1:11434';
-      }
-      if (!modelInput.value || modelInput.value.startsWith('gemini') || modelInput.value.startsWith('gpt')) {
-        modelInput.value = 'llama3.2';
-      }
-    } else if (provider === 'gemini') {
-      baseUrlField.style.display = 'none';
-      apiKeyField.style.display = 'block';
-      if (!modelInput.value || modelInput.value === 'llama3.2' || modelInput.value.startsWith('gpt')) {
-        modelInput.value = 'gemini-2.5-flash';
-      }
-    } else if (provider === 'openai') {
-      baseUrlField.style.display = 'block';
-      apiKeyField.style.display = 'block';
-      if (!baseUrlInput.value || baseUrlInput.value.includes('11434')) {
-        baseUrlInput.value = 'https://api.openai.com/v1';
-      }
-      if (!modelInput.value || modelInput.value === 'llama3.2' || modelInput.value.startsWith('gemini')) {
-        modelInput.value = 'gpt-4o-mini';
-      }
-    }
-  }
-
   async function loadProfileTab() {
     const res = await sendMsg({ type: C.MSG.GET_LOCAL_CONFIG });
     if (!res.ok) return;
 
     const cfg = res.localConfig;
     $('profileName').value = cfg.profileName || '';
+    $('accountNameOverride').value = cfg.accountNameOverride || '';
     $('accountEmailOverride').value = cfg.accountEmailOverride || '';
     selectedColor = cfg.profileColor || C.PROFILE_COLORS[0].hex;
     $('bridgeUrl').value = cfg.bridgeUrl || C.DEFAULT_BRIDGE_URL;
     $('bridgeToken').value = cfg.bridgeToken || '';
     $('desktopNotifications').checked = cfg.desktopNotifications !== false;
+    $('notifyWhenWidgetActive').checked = Boolean(cfg.notifyWhenWidgetActive);
     renderSwatches();
 
     renderConnectionBadge(res.connection?.status || 'unconfigured');
@@ -130,102 +89,34 @@
       : '0';
   }
 
-  async function loadAiTab() {
+  async function loadGlobalSummary() {
+    const providerEl = $('globalProvider');
+    const teamsEl = $('globalTeams');
+    if (!providerEl || !teamsEl) return;
+
     const res = await sendMsg({ type: C.MSG.GET_BRIDGE_SETTINGS });
     if (!res.ok || !res.data?.settings) {
-      setMsg('aiMsg', 'Connect to the local bridge first (Status & Profile tab).', 'info');
+      providerEl.textContent = 'Connect to bridge to view';
+      teamsEl.textContent = 'Connect to bridge to view';
       return;
     }
+
     const s = res.data.settings;
-    $('llmProvider').value = s.summarizer?.provider || 'local';
-    $('llmBaseUrl').value = s.summarizer?.baseUrl || 'http://127.0.0.1:11434';
-    $('llmModel').value = s.summarizer?.model || 'llama3.2';
-    $('minScoreForLlm').value = String(s.summarizer?.minScoreForLlm ?? 30);
-    $('apiKeyStatus').textContent = s.summarizer?.hasApiKey
-      ? `(saved: ${s.summarizer.apiKeyMasked})`
-      : '(none saved)';
-    $('llmApiKey').value = '';
-    clearApiKeyRequested = false;
-
-    $('userRoleContext').value = s.userRoleContext || '';
-    $('userAliases').value = (s.userAliases || []).join(', ');
-    $('userEmails').value = (s.userEmails || []).join(', ');
-    $('treatCcAsFyi').checked = s.treatCcAsFyi !== false;
-    $('filterNoise').checked = s.filterNoise !== false;
-    $('ignoreReadEmails').checked = s.ignoreReadEmails !== false;
-    $('maxEmailAgeHours').value = String(s.maxEmailAgeHours ?? 24);
-    $('vipSenders').value = (s.vipSenders || []).join(', ');
-    $('ignoredSenders').value = (s.ignoredSenders || []).join(', ');
-    $('urgentKeywords').value = (s.urgentKeywords || []).join(', ');
-    $('critInterval').value = String(s.reminderIntervals?.critical ?? 15);
-    $('highInterval').value = String(s.reminderIntervals?.high ?? 30);
-
-    $('teamsEnabled').checked = Boolean(s.teams?.enabled);
-    $('teamsMinPriority').value = s.teams?.minPriority || 'needs_reply';
-    $('teamsPayloadFormat').value = s.teams?.payloadFormat || 'adaptive_card';
-    $('teamsRepeatReminders').checked = Boolean(s.teams?.repeatReminders);
-    $('teamsUrlStatus').textContent = s.teams?.hasWebhookUrl
-      ? `(saved: ${s.teams.webhookUrlMasked})`
-      : '(none saved)';
-    $('teamsWebhookUrl').value = '';
-    clearWebhookRequested = false;
-
-    $('goalsEnabled').checked = s.goals?.enabled !== false;
-    $('goalsInterval').value = String(s.goals?.reminderIntervalMinutes ?? 120);
-    $('goalsEodTime').value = s.goals?.endOfDayTime || '17:30';
-    $('goalsSendToTeams').checked = s.goals?.sendToTeams !== false;
-
-    updateLlmVisibility();
-    setMsg('aiMsg', '');
-  }
-
-  function buildAiPayload() {
-    const apiKeyVal = $('llmApiKey').value.trim();
-    const webhookVal = $('teamsWebhookUrl').value.trim();
-    const summarizer = {
-      provider: $('llmProvider').value,
-      baseUrl: $('llmBaseUrl').value.trim(),
-      model: $('llmModel').value.trim(),
-      apiKey: apiKeyVal,
-      minScoreForLlm: Number($('minScoreForLlm').value),
+    const prov = s.summarizer?.provider || 'local';
+    const model = s.summarizer?.model || '';
+    const labels = {
+      local: 'Local heuristic (offline)',
+      ollama: model ? `Ollama · ${model}` : 'Ollama',
+      gemini: model ? `Gemini · ${model}` : 'Gemini',
+      openai: model ? `OpenAI · ${model}` : 'OpenAI',
     };
-    if (clearApiKeyRequested && !apiKeyVal) {
-      summarizer.clearApiKey = true;
+    providerEl.textContent = labels[prov] || prov;
+
+    if (s.teams?.enabled) {
+      teamsEl.textContent = s.teams?.hasWebhookUrl ? 'Enabled' : 'Enabled (no webhook)';
+    } else {
+      teamsEl.textContent = 'Disabled';
     }
-    const teams = {
-      enabled: $('teamsEnabled').checked,
-      webhookUrl: webhookVal,
-      minPriority: $('teamsMinPriority').value,
-      payloadFormat: $('teamsPayloadFormat').value,
-      repeatReminders: $('teamsRepeatReminders').checked,
-    };
-    if (clearWebhookRequested && !webhookVal) {
-      teams.clearWebhookUrl = true;
-    }
-    return {
-      userRoleContext: $('userRoleContext').value.trim(),
-      userAliases: $('userAliases').value,
-      userEmails: $('userEmails').value,
-      treatCcAsFyi: $('treatCcAsFyi').checked,
-      filterNoise: $('filterNoise').checked,
-      ignoreReadEmails: $('ignoreReadEmails').checked,
-      maxEmailAgeHours: Number($('maxEmailAgeHours').value) || 24,
-      vipSenders: $('vipSenders').value,
-      ignoredSenders: $('ignoredSenders').value,
-      urgentKeywords: $('urgentKeywords').value,
-      reminderIntervals: {
-        critical: Number($('critInterval').value) || 15,
-        high: Number($('highInterval').value) || 30,
-      },
-      summarizer,
-      teams,
-      goals: {
-        enabled: $('goalsEnabled').checked,
-        reminderIntervalMinutes: Number($('goalsInterval').value) || 120,
-        endOfDayTime: $('goalsEodTime').value.trim() || '17:30',
-        sendToTeams: $('goalsSendToTeams').checked,
-      },
-    };
   }
 
   function initTabs() {
@@ -237,7 +128,6 @@
         btn.classList.add('active');
         const target = $(`tab-${btn.dataset.tab}`);
         if (target) target.classList.add('active');
-        if (btn.dataset.tab === 'ai') loadAiTab();
       });
     });
   }
@@ -245,50 +135,8 @@
   document.addEventListener('DOMContentLoaded', () => {
     initTabs();
     renderSwatches();
-    updateLlmVisibility();
     loadProfileTab();
-
-    $('llmProvider').addEventListener('change', updateLlmVisibility);
-    $('llmApiKey').addEventListener('input', () => {
-      if ($('llmApiKey').value.trim()) clearApiKeyRequested = false;
-    });
-    $('teamsWebhookUrl').addEventListener('input', () => {
-      if ($('teamsWebhookUrl').value.trim()) clearWebhookRequested = false;
-    });
-
-    $('clearApiKeyBtn').addEventListener('click', async () => {
-      clearApiKeyRequested = true;
-      $('llmApiKey').value = '';
-      setMsg('aiMsg', 'Clearing saved API key…', 'info');
-      const res = await sendMsg({
-        type: C.MSG.SAVE_BRIDGE_SETTINGS,
-        settings: { summarizer: { clearApiKey: true } },
-      });
-      if (res.ok) {
-        clearApiKeyRequested = false;
-        $('apiKeyStatus').textContent = '(none saved)';
-        setMsg('aiMsg', 'Saved API key cleared.', 'ok');
-      } else {
-        setMsg('aiMsg', res.data?.error || res.error || 'Failed to clear API key', 'err');
-      }
-    });
-
-    $('clearWebhookBtn').addEventListener('click', async () => {
-      clearWebhookRequested = true;
-      $('teamsWebhookUrl').value = '';
-      setMsg('aiMsg', 'Clearing saved Teams webhook URL…', 'info');
-      const res = await sendMsg({
-        type: C.MSG.SAVE_BRIDGE_SETTINGS,
-        settings: { teams: { clearWebhookUrl: true } },
-      });
-      if (res.ok) {
-        clearWebhookRequested = false;
-        $('teamsUrlStatus').textContent = '(none saved)';
-        setMsg('aiMsg', 'Saved Teams webhook URL cleared.', 'ok');
-      } else {
-        setMsg('aiMsg', res.data?.error || res.error || 'Failed to clear Teams webhook URL', 'err');
-      }
-    });
+    loadGlobalSummary();
 
     $('scanNowBtn').addEventListener('click', async () => {
       setMsg('profileMsg', 'Injecting watcher & scanning open Outlook tabs…', 'info');
@@ -326,11 +174,13 @@
         type: C.MSG.SAVE_LOCAL_CONFIG,
         config: {
           profileName: $('profileName').value.trim(),
+          accountNameOverride: $('accountNameOverride').value.trim(),
           accountEmailOverride: $('accountEmailOverride').value.trim(),
           profileColor: selectedColor,
           bridgeUrl: $('bridgeUrl').value.trim(),
           bridgeToken: $('bridgeToken').value.trim(),
           desktopNotifications: $('desktopNotifications').checked,
+          notifyWhenWidgetActive: $('notifyWhenWidgetActive').checked,
         },
       });
       if (res.ok) {
@@ -343,49 +193,9 @@
           setMsg('profileMsg', `Saved locally (${pr?.reason || 'bridge offline'}).`, 'info');
         }
         loadProfileTab();
+        loadGlobalSummary();
       } else {
         setMsg('profileMsg', res.error || 'Failed to save profile', 'err');
-      }
-    });
-
-    $('testLlmBtn').addEventListener('click', async () => {
-      setMsg('aiMsg', 'Running test summary…', 'info');
-      const res = await sendMsg({
-        type: C.MSG.TEST_LLM,
-        settings: buildAiPayload(),
-      });
-      if (res.ok && res.data?.result) {
-        const r = res.data.result;
-        setMsg('aiMsg', `OK (${r.source}): "${r.summary}" [${r.actionTag}]`, 'ok');
-      } else {
-        setMsg('aiMsg', res.data?.error || res.error || 'AI test failed', 'err');
-      }
-    });
-
-    $('testTeamsBtn').addEventListener('click', async () => {
-      setMsg('aiMsg', 'Sending test card to Microsoft Teams…', 'info');
-      const res = await sendMsg({
-        type: C.MSG.TEST_TEAMS,
-        settings: buildAiPayload(),
-      });
-      if (res.ok) {
-        setMsg('aiMsg', `Teams test sent! Check your Teams chat (HTTP ${res.data?.status || 202}).`, 'ok');
-      } else {
-        setMsg('aiMsg', res.data?.error || res.error || 'Teams test failed', 'err');
-      }
-    });
-
-    $('saveAiBtn').addEventListener('click', async () => {
-      setMsg('aiMsg', 'Saving AI & priority rules…', 'info');
-      const res = await sendMsg({
-        type: C.MSG.SAVE_BRIDGE_SETTINGS,
-        settings: buildAiPayload(),
-      });
-      if (res.ok) {
-        setMsg('aiMsg', 'Saved! Active emails re-scored.', 'ok');
-        loadAiTab();
-      } else {
-        setMsg('aiMsg', res.data?.error || res.error || 'Failed to save settings', 'err');
       }
     });
   });

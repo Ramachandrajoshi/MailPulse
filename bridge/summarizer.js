@@ -1004,6 +1004,74 @@ async function summarizeWithLlm(email, localResult, config = {}, fetchImpl = glo
   }
 }
 
+async function testLlmConnection(config = {}, fetchImpl = globalThis.fetch, options = {}) {
+  const summarizer = config.summarizer || {};
+  const provider = summarizer.provider || 'local';
+  if (provider === 'local') {
+    return {
+      ok: true,
+      provider: 'local',
+      model: null,
+      latencyMs: 0,
+      error: null,
+      message: 'Local heuristic mode active (offline).',
+    };
+  }
+  const defaultModels = {
+    ollama: 'llama3.2',
+    gemini: 'gemini-2.5-flash',
+    openai: 'gpt-4o-mini',
+  };
+  const model = summarizer.model || defaultModels[provider] || null;
+  if (typeof fetchImpl !== 'function') {
+    return {
+      ok: false,
+      provider,
+      model,
+      latencyMs: 0,
+      error: 'fetch is unavailable',
+    };
+  }
+  const started = Date.now();
+  try {
+    const rawText = await callLlmRaw(
+      'Reply with exactly this JSON object: {"ok": true}',
+      config,
+      fetchImpl,
+      {
+        timeoutMs: options.timeoutMs || 12000,
+        temperature: 0,
+        systemPrompt: 'Respond strictly with valid JSON.',
+      }
+    );
+    const latencyMs = Date.now() - started;
+    if (!String(rawText || '').trim()) {
+      return {
+        ok: false,
+        provider,
+        model,
+        latencyMs,
+        error: 'Empty response from provider',
+      };
+    }
+    return {
+      ok: true,
+      provider,
+      model,
+      latencyMs,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      provider,
+      model,
+      latencyMs: Date.now() - started,
+      error: err && err.message ? err.message : String(err),
+    };
+  }
+}
+
 module.exports = {
   TRIAGE_VERSION,
   BUILTIN_URGENT_KEYWORDS,
@@ -1011,6 +1079,7 @@ module.exports = {
   buildUrgencyReason,
   analyzeEmailLocal,
   summarizeWithLlm,
+  testLlmConnection,
   buildDraftReplyPrompt,
   draftReplyWithLlm,
   stripSubjectPrefixes,

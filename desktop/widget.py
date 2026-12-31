@@ -50,6 +50,7 @@ from desktop.client import (
     tomorrow_morning_ms,
 )
 from desktop.goals_tab import ensure_goals_skeleton, update_goals_tab
+from desktop.settings_window import SettingsWindow
 from desktop.theme import (
     BG_BASE,
     BG_BTN,
@@ -193,6 +194,7 @@ class MailPulseDesktopWidget:
         self._last_geom: tuple[int, int, int, int] | None = None  # (w, h, x, y)
         self._saved_pos: tuple[int, int] | None = None
         self._tray: SystemTrayIcon | None = None
+        self._settings_window: SettingsWindow | None = None
 
         # Restore persisted UI preferences before initial window placement
         self._load_ui_prefs()
@@ -858,12 +860,25 @@ class MailPulseDesktopWidget:
         except tk.TclError:
             pass
 
+    def _open_settings(self) -> None:
+        self._settings_window = SettingsWindow.show(
+            self.root,
+            self.client,
+            get_profiles=lambda: list((self.state or {}).get("profiles") or []),
+            on_saved=self._on_settings_saved,
+        )
+
+    def _on_settings_saved(self) -> None:
+        self._show_notice("Settings saved")
+        self._trigger_refresh(force=True)
+
     def _popup_context_menu(self, x: int, y: int) -> None:
         menu = tk.Menu(self.root, tearoff=0, bg=BG_SURFACE, fg=FG_PRIMARY, activebackground=BG_PRIMARY, activeforeground="#ffffff")
         menu.add_command(
             label="Show Widget" if self.hidden else "Hide Widget",
             command=self._toggle_visibility,
         )
+        menu.add_command(label="Settings…", command=self._open_settings)
         menu.add_separator()
         dnd_sub = tk.Menu(menu, tearoff=0, bg=BG_SURFACE, fg=FG_PRIMARY, activebackground=BG_PRIMARY, activeforeground="#ffffff")
         dnd_sub.add_command(label="DND 1h", command=lambda: self._set_dnd("1h"))
@@ -940,6 +955,12 @@ class MailPulseDesktopWidget:
         self.stop_event.set()
         self.refresh_event.set()
         self._hide_toast()
+        if self._settings_window is not None:
+            try:
+                self._settings_window.close()
+            except Exception:
+                pass
+            self._settings_window = None
         if self._tray is not None:
             try:
                 self._tray.stop()
@@ -1349,6 +1370,9 @@ class MailPulseDesktopWidget:
         self._dnd_sig = dnd_active
         _make_button(
             hdr, "↻", lambda: (self._trigger_refresh(force=True), self._show_notice("Refreshing…")), bg=BG_SURFACE, hover_bg=BG_BTN, fg=FG_SECONDARY, font=("Segoe UI", 10, "bold"), padx=6, pady=1
+        ).pack(side="right", padx=(0, 2))
+        _make_button(
+            hdr, "⚙", self._open_settings, bg=BG_SURFACE, hover_bg=BG_BTN, fg=FG_SECONDARY, font=("Segoe UI", 10, "bold"), padx=6, pady=1
         ).pack(side="right", padx=(0, 2))
 
         self._bind_drag(hdr)

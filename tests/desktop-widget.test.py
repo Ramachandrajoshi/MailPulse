@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import importlib
 import importlib.util
 import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import tkinter as tk
 import unittest
 from unittest import mock
@@ -21,6 +23,7 @@ spec = importlib.util.spec_from_file_location("mailpulse_widget", WIDGET_PATH)
 assert spec is not None and spec.loader is not None
 widget = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(widget)
+settings_window = importlib.import_module("desktop.settings_window")
 
 
 class DesktopWidgetHelpersTest(unittest.TestCase):
@@ -108,6 +111,9 @@ class BridgeClientTest(unittest.TestCase):
                     self._send(401, {"ok": False, "error": "Unauthorized"})
                     return
                 parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/api/settings":
+                    self._send(200, {"ok": True, "settings": {"summarizer": {"provider": "local"}}})
+                    return
                 qs = urllib.parse.parse_qs(parsed.query)
                 since = int(qs.get("sinceVersion", ["-1"])[0])
                 if parsed.path == "/api/state":
@@ -133,6 +139,16 @@ class BridgeClientTest(unittest.TestCase):
                 body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
                 test_case.received.append({"path": self.path, "body": body})
                 self._send(200, {"ok": True})
+
+            def do_PUT(self) -> None:
+                tok = self.headers.get("X-MailPulse-Token")
+                if tok != test_case.expected_token:
+                    self._send(401, {"ok": False, "error": "Unauthorized"})
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                test_case.received.append({"path": self.path, "body": body, "method": "PUT"})
+                self._send(200, {"ok": True, "settings": body})
 
         self.server = HTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
@@ -210,6 +226,24 @@ class BridgeClientTest(unittest.TestCase):
         self.assertEqual(self.received[3]["path"], "/api/goals/send-recap")
         self.assertEqual(self.received[4]["path"], "/api/goals/ack")
         self.assertEqual(self.received[4]["body"], {"kind": "eod"})
+
+    def test_settings_methods(self) -> None:
+        client = widget.BridgeClient(self.cfg_path)
+        got = client.get_settings()
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["data"]["settings"]["summarizer"]["provider"], "local")
+
+        self.assertTrue(client.update_settings({"vipSenders": "boss@acme.com"})["ok"])
+        self.assertTrue(client.test_llm({"summarizer": {"provider": "ollama"}})["ok"])
+        self.assertTrue(client.test_teams()["ok"])
+
+        self.assertEqual(self.received[0]["path"], "/api/settings")
+        self.assertEqual(self.received[0].get("method"), "PUT")
+        self.assertEqual(self.received[0]["body"], {"vipSenders": "boss@acme.com"})
+        self.assertEqual(self.received[1]["path"], "/api/llm/test")
+        self.assertEqual(self.received[1]["body"], {"summarizer": {"provider": "ollama"}})
+        self.assertEqual(self.received[2]["path"], "/api/teams/test")
+        self.assertEqual(self.received[2]["body"], {})
 
 
 def _sample_state(version: int = 1, waiting_minutes: int = 14, needs_reply: int = 1, goals: list | None = None) -> dict:
@@ -789,6 +823,164 @@ class WidgetStabilityAndMonitorTest(unittest.TestCase):
             updated_outer = app._email_card_refs["p1::c1"]["outer"]
             self.assertEqual(len(find_labels_by_text(updated_outer, "15m")), 1)
             self.assertEqual(len(find_labels_by_text(updated_outer, "Tomorrow 9am")), 1)
+        finally:
+            app.quit_app()
+
+
+class SettingsWindowTest(unittest.TestCase):
+    def tearDown(self) -> None:
+        inst = settings_window.SettingsWindow._instance
+        if inst is not None:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            settings_window.SettingsWindow._instance = None
+
+    def test_helpers(self) -> None:
+        self.assertEqual(settings_window.apply_provider_defaults("gemini", "", "llama3.2")[1], "gemini-2.5-flash")
+        self.assertEqual(
+            settings_window.apply_provider_defaults("openai", "http://127.0.0.1:11434", "llama3.2"),
+            ("https://api.openai.com/v1", "gpt-4o-mini"),
+        )
+        self.assertIs(settings_window.provider_field_visibility("gemini")["base_url"], False)
+        self.assertIs(settings_window.provider_field_visibility("gemini")["api_key"], True)
+        self.assertEqual(settings_window.normalize_eod_time("17"), "17:00")
+        self.assertIsNone(settings_window.normalize_eod_time("25:00"))
+        self.assertEqual(settings_window.join_list(["a", "b"]), "a, b")
+        self.assertEqual(settings_window.join_list(None), "")
+
+    def test_open_populate_and_actions(self) -> None:
+        sample = {
+            "summarizer": {
+                "provider": "gemini",
+                "baseUrl": "http://127.0.0.1:11434",
+                "model": "gemini-2.5-flash",
+                "minScoreForLlm": 35,
+                "hasApiKey": True,
+                "apiKeyMasked": "****1234",
+            },
+            "maxEmailAgeHours": 48,
+            "filterNoise": True,
+            "ignoreReadEmails": True,
+            "treatCcAsFyi": True,
+            "userRoleContext": "Prioritize customer escalations.",
+            "userAliases": ["Alex", "AJ"],
+            "userEmails": ["alex@company.com"],
+            "vipSenders": ["ceo@client.com", "@vip.com"],
+            "urgentKeywords": ["outage"],
+            "ignoredSenders": ["spam@example.com"],
+            "reminderIntervals": {"critical": 10, "high": 25},
+            "teams": {
+                "enabled": True,
+                "hasWebhookUrl": True,
+                "webhookUrlMasked": "https://hook/…ab1234",
+                "minPriority": "needs_reply",
+                "payloadFormat": "adaptive_card",
+                "repeatReminders": False,
+            },
+            "goals": {
+                "enabled": True,
+                "reminderIntervalMinutes": 90,
+                "workdayStartHour": 8,
+                "workdayEndHour": 19,
+                "endOfDayTime": "18:00",
+                "sendToTeams": True,
+            },
+        }
+        profiles = [
+            {"profileId": "p1", "name": "Client A", "color": "#6366f1", "accountEmail": "a@client.com", "status": "online"},
+            {"profileId": "p2", "name": "Personal", "color": "#10b981", "accountEmail": "me@outlook.com", "status": "stale"},
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text(json.dumps({"host": "127.0.0.1", "port": 47821, "token": "tok-12345678"}), encoding="utf-8")
+
+            class FakeClient:
+                def __init__(self) -> None:
+                    self.config_path = cfg
+                    self.updates: list[dict] = []
+
+                def get_settings(self) -> dict:
+                    return {"ok": True, "data": {"ok": True, "settings": sample}}
+
+                def update_settings(self, payload: dict) -> dict:
+                    self.updates.append(payload)
+                    return {"ok": True, "data": {"ok": True, "settings": sample}}
+
+                def test_llm(self, _payload: dict | None = None) -> dict:
+                    return {"ok": True, "data": {"ok": True, "provider": "ollama", "model": "llama3.2", "latencyMs": 42}}
+
+                def test_teams(self, _payload: dict | None = None) -> dict:
+                    return {"ok": True, "data": {"ok": True, "status": 202}}
+
+            fake = FakeClient()
+            root = tk.Tk()
+            root.withdraw()
+
+            def pump(pred) -> None:
+                for _ in range(150):
+                    root.update()
+                    if pred():
+                        return
+                    time.sleep(0.02)
+                self.fail("Timed out waiting for SettingsWindow async update")
+
+            try:
+                win = settings_window.SettingsWindow.show(root, fake, get_profiles=lambda: profiles)
+                pump(lambda: win.vars["provider"].get() == "gemini")
+
+                self.assertIn("****1234", win.api_key_status.cget("text"))
+                self.assertEqual(win.vars["vip_senders"].get(), "ceo@client.com, @vip.com")
+                self.assertEqual(win._rows["base_url"].winfo_manager(), "")
+                self.assertEqual(win._rows["api_key"].winfo_manager(), "grid")
+                self.assertEqual(len(win._profile_rows), 2)
+
+                same = settings_window.SettingsWindow.show(root, fake, get_profiles=lambda: profiles)
+                self.assertIs(same, win)
+
+                win.vars["provider"].set("ollama")
+                root.update()
+                self.assertEqual(win.vars["model"].get(), "llama3.2")
+                self.assertEqual(win._rows["base_url"].winfo_manager(), "grid")
+
+                payload = win.build_payload()
+                self.assertEqual(payload["summarizer"]["provider"], "ollama")
+                self.assertNotIn("apiKey", payload["summarizer"])
+                self.assertEqual(payload["goals"]["endOfDayTime"], "18:00")
+
+                win._test_llm()
+                pump(lambda: "42 ms" in win.llm_status.cget("text"))
+
+                win._test_teams()
+                pump(lambda: "202" in win.teams_status.cget("text"))
+
+                win._save()
+                pump(lambda: len(fake.updates) >= 1)
+
+                win._clear_api_key()
+                pump(lambda: len(fake.updates) >= 2 and fake.updates[-1] == {"summarizer": {"clearApiKey": True}})
+
+                self.assertTrue(bool(win.win.bind("<Escape>")))
+                win.close()
+                self.assertFalse(win.is_open())
+                self.assertIsNone(settings_window.SettingsWindow._instance)
+            finally:
+                root.destroy()
+
+    def test_widget_opens_settings(self) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        client = widget.BridgeClient(Path(tempfile.gettempdir()) / "nonexistent-mailpulse-cfg.json")
+        app = widget.MailPulseDesktopWidget(root, client, smoke_test=False, start_poller=False)
+        try:
+            app._open_settings()
+            self.assertIsNotNone(app._settings_window)
+            self.assertTrue(app._settings_window.is_open())
+            first = app._settings_window
+            app._open_settings()
+            self.assertIs(app._settings_window, first)
         finally:
             app.quit_app()
 

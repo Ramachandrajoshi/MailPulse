@@ -290,8 +290,25 @@ textarea { resize: vertical; }
   gap: 8px;
 }
 
-.llm-fields.hidden {
-  display: none;
+.global-card {
+  margin-top: 12px;
+  background: rgba(99, 102, 241, 0.08);
+  border: 1px solid rgba(129, 140, 248, 0.3);
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.global-card .card-title {
+  font-weight: 700;
+  font-size: 11.5px;
+  color: #a5b4fc;
+}
+
+.global-card .hint {
+  margin: 4px 0 0;
 }
 
 .guide {

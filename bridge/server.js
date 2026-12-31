@@ -12,7 +12,7 @@ const {
   addIgnoredSender,
 } = require('./config');
 const { MailPulseStore } = require('./store');
-const { analyzeEmailLocal, summarizeWithLlm, draftReplyWithLlm } = require('./summarizer');
+const { analyzeEmailLocal, summarizeWithLlm, draftReplyWithLlm, testLlmConnection } = require('./summarizer');
 const { shouldNotifyTeams, sendTeamsNotification, sendTeamsGoalRecap } = require('./teams-notifier');
 const { evaluateGoalReminder } = require('./goals');
 
@@ -651,6 +651,20 @@ function createBridgeServer(options = {}) {
         return;
       }
 
+      // Lightweight LLM connectivity test (merges unsaved summarizer preview fields)
+      if (req.method === 'POST' && pathname === '/api/llm/test') {
+        const body = await readJsonBody(req);
+        const previewSummarizer = body && typeof body.summarizer === 'object' && body.summarizer
+          ? body.summarizer
+          : (body && typeof body.provider === 'string' ? body : null);
+        const previewConfig = previewSummarizer
+          ? updateSettings(config, { summarizer: previewSummarizer })
+          : config;
+        const result = await testLlmConnection(previewConfig, fetchImpl, { timeoutMs: 12000 });
+        sendJson(res, 200, result);
+        return;
+      }
+
       // Test configured LLM summarizer with sample email
       if (req.method === 'POST' && pathname === '/api/test-llm') {
         const body = await readJsonBody(req);
@@ -759,7 +773,7 @@ function createBridgeServer(options = {}) {
       }
 
       // Test configured Microsoft Teams Workflow Webhook
-      if (req.method === 'POST' && pathname === '/api/test-teams') {
+      if (req.method === 'POST' && (pathname === '/api/test-teams' || pathname === '/api/teams/test')) {
         const body = await readJsonBody(req);
         const previewConfig = body && Object.keys(body).length > 0
           ? updateSettings(config, body)
