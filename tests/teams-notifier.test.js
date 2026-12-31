@@ -207,3 +207,39 @@ test('Teams notifier excludes passive-loop emails unless boosted/flagged/all_wor
   const ccFyiCard = buildTeamsPayload(passiveCc, 'adaptive_card');
   assert.ok(ccFyiCard.attachments[0].content.body[0].text.includes('CC · FYI'));
 });
+
+test('shouldNotifyTeams honors pauseRemindersOutsideWorkday quiet hours', () => {
+  const nightNow = new Date(2026, 11, 30, 22, 30, 0, 0).getTime();
+  const dayNow = new Date(2026, 11, 30, 10, 30, 0, 0).getTime();
+  const cfg = {
+    pauseRemindersOutsideWorkday: true,
+    goals: { workdayStartHour: 9, workdayEndHour: 18 },
+    teams: {
+      enabled: true,
+      webhookUrl: 'https://prod.logic.azure.com/hook',
+      minPriority: 'needs_reply',
+      repeatReminders: false,
+      enabledAt: dayNow - 3600000,
+    },
+  };
+  const email = {
+    id: 'p1::q1',
+    status: 'active',
+    isNoise: false,
+    pendingLlmTriage: false,
+    unread: true,
+    replied: false,
+    priority: 'high',
+    needsReply: true,
+    isNewArrival: true,
+    receivedAt: nightNow - 1000,
+    threadFingerprint: 'fp-q1',
+  };
+
+  assert.deepEqual(shouldNotifyTeams(email, cfg, nightNow), { send: false, reason: 'quiet_hours' });
+  assert.deepEqual(shouldNotifyTeams({ ...email, receivedAt: dayNow - 1000 }, cfg, dayNow), { send: true, isReminder: false });
+  assert.deepEqual(
+    shouldNotifyTeams(email, { ...cfg, pauseRemindersOutsideWorkday: false }, nightNow),
+    { send: true, isReminder: false }
+  );
+});

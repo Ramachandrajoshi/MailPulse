@@ -1264,3 +1264,141 @@ test('hasPendingTimeSensitiveUpdate matches quiet hours, snoozes, and due remind
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('quiet hours suppresses unacked newArrivals in getSnapshot and keeps hasPendingTimeSensitiveUpdate false', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
+    const nightNow = new Date(2026, 11, 30, 22, 30, 0, 0).getTime();
+    const nextMorningNow = new Date(2026, 11, 31, 10, 30, 0, 0).getTime();
+    const cfg = {
+      ...createDefaultConfig(),
+      pauseRemindersOutsideWorkday: true,
+      goals: { enabled: false, workdayStartHour: 9, workdayEndHour: 18 },
+    };
+
+    // Baseline sync first so next unread email sets isNewArrival = true
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      [{
+        convId: 'base-1',
+        sender: 'Init',
+        senderEmail: 'init@acme.com',
+        subject: 'Baseline',
+        preview: 'Read baseline message.',
+        timeText: '10:00 PM',
+        unread: false,
+      }],
+      cfg,
+      { now: nightNow - 60_000, folder: 'Inbox' }
+    );
+
+    const arrivalRes = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      [{
+        convId: 'night-1',
+        sender: 'Client',
+        senderEmail: 'client@acme.com',
+        subject: 'Urgent production question?',
+        preview: 'Could you confirm the config?',
+        timeText: '10:28 PM',
+        unread: true,
+      }],
+      cfg,
+      { now: nightNow, folder: 'Inbox' }
+    );
+    assert.equal(arrivalRes.newArrivalCount, 1);
+    assert.equal(store.state.emails['p1::night-1'].isNewArrival, true);
+    assert.equal(store.state.emails['p1::night-1'].newArrivalAcked, false);
+
+    // Outside workday: stays in emails (needsReplyList) & counts, but newArrivals & dueReminders are empty
+    const nightSnap = store.getSnapshot(cfg, nightNow);
+    assert.equal(nightSnap.emails.length, 1);
+    assert.equal(nightSnap.counts.needsReply, 1);
+    assert.equal(nightSnap.counts.unread, 1);
+    assert.equal(nightSnap.newArrivals.length, 0);
+    assert.equal(nightSnap.dueReminders.length, 0);
+    assert.equal(nightSnap.counts.newArrivals, 0);
+    assert.equal(nightSnap.counts.due, 0);
+    assert.equal(store.hasPendingTimeSensitiveUpdate(cfg, nightNow), false);
+
+    // Next morning inside workday: arrival surfaces immediately
+    const morningCfg = { ...cfg, maxEmailAgeHours: 24 };
+    const daySnap = store.getSnapshot(morningCfg, nextMorningNow);
+    assert.equal(daySnap.newArrivals.length, 1);
+    assert.equal(daySnap.dueReminders.length, 1);
+    assert.equal(store.hasPendingTimeSensitiveUpdate(morningCfg, nextMorningNow), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('senderChanged invalidates preserveLlm and re-queues LLM triage on identical preview within 60s', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MailPulseStore(dir, { saveDebounceMs: 10 });
+    const now = new Date(2026, 11, 30, 14, 0, 0, 0).getTime();
+    const cfg = {
+      ...createDefaultConfig(),
+      summarizer: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', model: 'llama3.2', minScoreForLlm: 10 },
+    };
+
+    store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      [{
+        convId: 'llm-grp',
+        sender: 'Alice',
+        senderEmail: 'alice@client.com',
+        subject: 'Rollout sign-off',
+        preview: 'Approved',
+        timeText: '1:58 PM',
+        unread: true,
+      }],
+      cfg,
+      { now, folder: 'Inbox' }
+    );
+
+    // Simulate existing Ollama summary for Alice's message
+    store.updateLlmSummary('p1::llm-grp', {
+      summary: 'Alice approved the rollout.',
+      actionTag: 'FYI',
+      needsReply: false,
+      importanceScore: 40,
+      priority: 'normal',
+      reasons: ['Alice approved'],
+      source: 'ollama',
+      isNoise: false,
+      triageVersion: 5,
+    }, now + 500);
+    assert.equal(store.state.emails['p1::llm-grp'].summarySource, 'ollama');
+    assert.equal(store.state.emails['p1::llm-grp'].summary, 'Alice approved the rollout.');
+
+    // Rapid reply from Bob within the same minute with IDENTICAL preview "Approved"
+    const queued = [];
+    const res = store.upsertProfileBatch(
+      { profileId: 'p1', name: 'Work', color: '#6366f1' },
+      [{
+        convId: 'llm-grp',
+        sender: 'Bob',
+        senderEmail: 'bob@client.com',
+        subject: 'Rollout sign-off',
+        preview: 'Approved',
+        timeText: '1:58 PM',
+        unread: true,
+      }],
+      cfg,
+      {
+        now: now + 1000,
+        folder: 'Inbox',
+        onNeedsLlm: (email) => queued.push(email.id),
+      }
+    );
+
+    assert.equal(res.llmCandidates.length, 1, 'senderChanged must invalidate preserveLlm and produce an LLM candidate');
+    assert.deepEqual(queued, ['p1::llm-grp']);
+    assert.equal(store.state.emails['p1::llm-grp'].sender, 'Bob');
+    assert.equal(store.state.emails['p1::llm-grp'].summarySource, 'local');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -724,7 +724,7 @@ class SettingsWindow:
 
         cb_quiet = self._checkbox(
             parent,
-            "Pause email reminder popups outside workday hours",
+            "Pause email popups & Teams alerts outside workday hours",
             self.vars["pause_outside_workday"],  # type: ignore[arg-type]
         )
         cb_quiet.grid(row=r, column=0, sticky="w", pady=(0, 4))

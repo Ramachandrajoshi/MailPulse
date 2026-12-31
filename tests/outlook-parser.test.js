@@ -753,3 +753,32 @@ test('extractReadingPane handles newest-on-top threads via timestamps, expanded 
   assert.ok(paneExp.latestBodyExcerpt.includes('Expanded latest turn'));
   assert.ok(paneExp.threadContext.includes('Collapsed earlier turn'));
 });
+
+test('extractReadingPane respects DMY dateOrder across month boundary in newest-on-top thread', () => {
+  const doc = makeDoc('Mail - Inbox - Outlook', [
+    el('div', { role: 'listbox', 'aria-label': 'Message list' }, [
+      el('div', { role: 'option', 'aria-selected': 'true', 'data-convid': 'conv-dmy-boundary' }, [
+        el('span', {}, ['Priya']),
+        el('span', {}, ['Quarter close']),
+        el('span', {}, ['9:15 AM']),
+        el('span', {}, ['[img]']),
+      ]),
+    ]),
+    el('div', { 'aria-label': 'Reading Pane' }, [
+      el('div', { role: 'heading', 'aria-level': '2' }, ['Quarter close']),
+      el('div', { class: 'msg-card' }, [
+        el('span', {}, ['01/04/2026 9:15 AM']),
+        el('div', { 'aria-label': 'Message body', role: 'document' }, ['April first latest turn confirming numbers.']),
+      ]),
+      el('div', { class: 'msg-card' }, [
+        el('span', {}, ['31/03/2026 4:40 PM']),
+        el('div', { 'aria-label': 'Message body', role: 'document' }, ['March thirty-first earlier turn requesting review.']),
+      ]),
+    ]),
+  ]);
+
+  const paneDmy = extractReadingPane(doc, { dateOrder: 'DMY' });
+  assert.ok(paneDmy);
+  assert.ok(paneDmy.latestBodyExcerpt.includes('April first latest turn'));
+  assert.ok(paneDmy.threadContext.includes('March thirty-first earlier turn'));
+});

@@ -1,6 +1,6 @@
 'use strict';
 
-const { getIntervalMinutes } = require('./reminder-engine');
+const { getIntervalMinutes, isOutsideWorkdayQuietHours } = require('./reminder-engine');
 const { isEmailTooOld } = require('./time-parser');
 
 function isValidWebhookUrl(url) {
@@ -15,6 +15,9 @@ function isValidWebhookUrl(url) {
 }
 
 function shouldNotifyTeams(email, config = {}, now = Date.now()) {
+  if (isOutsideWorkdayQuietHours(config, now)) {
+    return { send: false, reason: 'quiet_hours' };
+  }
   const teams = config?.teams || {};
   if (!teams.enabled || !teams.webhookUrl) {
     return { send: false, reason: 'disabled' };

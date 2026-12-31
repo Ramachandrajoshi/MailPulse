@@ -1154,7 +1154,18 @@
     return out;
   }
 
-  function parseHeaderTimestampMs(raw) {
+  const defaultDateOrder = (() => {
+    try {
+      const parts = new Intl.DateTimeFormat().formatToParts(new Date(2026, 0, 25));
+      const dayIdx = parts.findIndex((p) => p.type === 'day');
+      const monthIdx = parts.findIndex((p) => p.type === 'month');
+      return dayIdx !== -1 && monthIdx !== -1 && dayIdx < monthIdx ? 'DMY' : 'MDY';
+    } catch {
+      return 'MDY';
+    }
+  })();
+
+  function parseHeaderTimestampMs(raw, dateOrder = defaultDateOrder) {
     const cleaned = cleanText(raw);
     if (!cleaned || cleaned.length < 4 || cleaned.length > 80) return NaN;
 
@@ -1174,6 +1185,12 @@
       let month = a;
       let day = b;
       if (a > 12 && b <= 12) {
+        day = a;
+        month = b;
+      } else if (b > 12 && a <= 12) {
+        month = a;
+        day = b;
+      } else if (dateOrder === 'DMY') {
         day = a;
         month = b;
       }
@@ -1222,7 +1239,7 @@
     return NaN;
   }
 
-  function extractMessageTimestamp(rootEl, bodyEl) {
+  function extractMessageTimestamp(rootEl, bodyEl, dateOrder = defaultDateOrder) {
     if (!rootEl) return NaN;
     const isInvalid = (n) => {
       if (!n || n.nodeType !== 1) return true;
@@ -1237,17 +1254,17 @@
       const tag = String(node.tagName || '').toUpperCase();
       if (tag === 'TIME') {
         const dtAttr = getAttr(node, 'datetime');
-        const tsAttr = parseHeaderTimestampMs(dtAttr);
+        const tsAttr = parseHeaderTimestampMs(dtAttr, dateOrder);
         if (Number.isFinite(tsAttr)) return tsAttr;
       }
       const attrs = [getAttr(node, 'title'), getAttr(node, 'aria-label')];
       for (const a of attrs) {
-        const ts = parseHeaderTimestampMs(a);
+        const ts = parseHeaderTimestampMs(a, dateOrder);
         if (Number.isFinite(ts)) return ts;
       }
       const hasElemChildren = (node.childNodes || []).some((c) => c && c.nodeType === 1);
       if (!hasElemChildren) {
-        const ts = parseHeaderTimestampMs(node.textContent || '');
+        const ts = parseHeaderTimestampMs(node.textContent || '', dateOrder);
         if (Number.isFinite(ts)) return ts;
       }
     }
@@ -1289,8 +1306,11 @@
     return queryAll(container, '[aria-label*="You replied" i], [title*="You replied" i]').some((n) => !isUiActionButton(n));
   }
 
-  function extractReadingPane(doc) {
+  function extractReadingPane(doc, options = {}) {
     if (!doc) return null;
+    const dateOrder = options && (options.dateOrder === 'DMY' || options.dateOrder === 'MDY')
+      ? options.dateOrder
+      : defaultDateOrder;
     const pane =
       queryOne(doc, '[aria-label*="Reading Pane" i]') ||
       queryOne(doc, '[data-app-section="ReadingPane"]') ||
@@ -1323,7 +1343,7 @@
     const bodyNoQuotes = bodyEls.map((el) => collectTextExcludingQuotes(el));
     const msgRoots = bodyEls.map((el) => findLatestMessageRoot(el, pane, bodySelector));
     const msgTimestamps = bodyEls.length > 1
-      ? bodyEls.map((el, idx) => extractMessageTimestamp(msgRoots[idx], el))
+      ? bodyEls.map((el, idx) => extractMessageTimestamp(msgRoots[idx], el, dateOrder))
       : [];
 
     let bodyEl = pane;

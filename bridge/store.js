@@ -492,6 +492,7 @@ function applyTriageUpdate(
     addressingChanged,
     reopened,
     clearedStaleReplied,
+    senderChanged = false,
     ignoreRead,
     isTooOld,
     now,
@@ -509,7 +510,7 @@ function applyTriageUpdate(
     lastUpdatedAt: now,
   });
   const local = precomputedLocal || analyzeEmailLocal(existing, config);
-  const preserveLlm = existing.summarySource && existing.summarySource !== 'local' && !previewChanged && !bodyExpanded && !addressingChanged && !reopened && !clearedStaleReplied;
+  const preserveLlm = existing.summarySource && existing.summarySource !== 'local' && !previewChanged && !bodyExpanded && !addressingChanged && !senderChanged && !reopened && !clearedStaleReplied;
   existing.importanceScore = local.importanceScore;
   existing.priority = local.priority;
   existing.reasons = local.reasons;
@@ -1099,6 +1100,7 @@ class MailPulseStore {
             previewChanged: replyState.previewChanged,
             bodyExpanded: replyState.bodyExpanded,
             addressingChanged: replyState.addressingChanged,
+            senderChanged: replyState.senderChanged,
             reopened: replyState.reopened,
             clearedStaleReplied: replyState.clearedStaleReplied,
             ignoreRead,
@@ -1784,6 +1786,7 @@ class MailPulseStore {
       if (ignoreReadEmails && !email.unread && !email.boosted) continue;
 
       if (
+        !quietHours &&
         email.status === 'active' &&
         !email.replied &&
         !email.pendingLlmTriage &&
@@ -1843,6 +1846,7 @@ class MailPulseStore {
     const evaluated = evaluateReminders(allEmails, config, now);
     const ignoreReadEmails = config?.ignoreReadEmails !== false;
     const maxEmailAgeHours = config?.maxEmailAgeHours ?? 24;
+    const quietHours = isOutsideWorkdayQuietHours(config, now);
 
     const enrich = (e) => {
       const effectiveTs = Number.isFinite(e.receivedAt) ? e.receivedAt : (e.firstSeenAt || now);
@@ -1868,20 +1872,22 @@ class MailPulseStore {
       .map(enrich)
       .sort((a, b) => (b.importanceScore || 0) - (a.importanceScore || 0) || (b.receivedAt || b.lastSeenAt || 0) - (a.receivedAt || a.lastSeenAt || 0));
 
-    const newArrivals = allEmails
-      .filter((e) =>
-        e.status === 'active' &&
-        (!e.snoozedUntil || e.snoozedUntil <= now) &&
-        (!e.isNoise || e.boosted) &&
-        !e.replied &&
-        (!ignoreReadEmails || e.unread || e.boosted) &&
-        (e.boosted || !isEmailTooOld(e, maxEmailAgeHours, now)) &&
-        !e.pendingLlmTriage &&
-        e.isNewArrival &&
-        !e.newArrivalAcked
-      )
-      .map((e) => ({ ...enrich(e), isNewArrival: true }))
-      .sort((a, b) => (b.receivedAt || b.firstSeenAt || 0) - (a.receivedAt || a.firstSeenAt || 0));
+    const newArrivals = quietHours
+      ? []
+      : allEmails
+          .filter((e) =>
+            e.status === 'active' &&
+            (!e.snoozedUntil || e.snoozedUntil <= now) &&
+            (!e.isNoise || e.boosted) &&
+            !e.replied &&
+            (!ignoreReadEmails || e.unread || e.boosted) &&
+            (e.boosted || !isEmailTooOld(e, maxEmailAgeHours, now)) &&
+            !e.pendingLlmTriage &&
+            e.isNewArrival &&
+            !e.newArrivalAcked
+          )
+          .map((e) => ({ ...enrich(e), isNewArrival: true }))
+          .sort((a, b) => (b.receivedAt || b.firstSeenAt || 0) - (a.receivedAt || a.firstSeenAt || 0));
 
     // Also hold back urgent due reminders briefly while initial LLM triage runs
     const readyDueReminders = evaluated.dueReminders.filter((e) => !e.pendingLlmTriage);
