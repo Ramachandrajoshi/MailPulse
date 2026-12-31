@@ -49,6 +49,9 @@ if os.name == "nt":
 
 
 
+_MUTEX_HANDLE: Any = None
+
+
 def acquire_single_instance_mutex(name: str = MUTEX_NAME) -> bool:
     """Return True if we are the sole instance; False if another instance exists."""
     global _MUTEX_HANDLE
@@ -56,6 +59,10 @@ def acquire_single_instance_mutex(name: str = MUTEX_NAME) -> bool:
         return True
     try:
         kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.GetLastError.argtypes = []
+        kernel32.GetLastError.restype = wintypes.DWORD
         handle = kernel32.CreateMutexW(None, False, name)
         last_err = kernel32.GetLastError()
         _MUTEX_HANDLE = handle
@@ -81,9 +88,20 @@ def apply_win11_rounded_corners(win: tk.Misc) -> None:
         return
     try:
         win.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        user32 = ctypes.windll.user32
+        dwmapi = ctypes.windll.dwmapi
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            wintypes.LPCVOID,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
         pref = ctypes.c_int(DWMWCP_ROUND)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+        dwmapi.DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             ctypes.byref(pref),
@@ -186,18 +204,41 @@ class SystemTrayIcon:
                         ("dwInfoFlags", wintypes.DWORD),
                     ]
 
+                kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+                kernel32.GetModuleHandleW.restype = wintypes.HMODULE
                 user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
                 user32.DefWindowProcW.restype = LRESULT
                 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
                 user32.GetCursorPos.restype = wintypes.BOOL
                 user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
                 user32.LoadIconW.restype = wintypes.HICON
+                user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+                user32.RegisterClassExW.restype = wintypes.ATOM
+                user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+                user32.UnregisterClassW.restype = wintypes.BOOL
                 user32.CreateWindowExW.argtypes = [
                     wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
                     ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                     wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
                 ]
                 user32.CreateWindowExW.restype = wintypes.HWND
+                user32.DestroyWindow.argtypes = [wintypes.HWND]
+                user32.DestroyWindow.restype = wintypes.BOOL
+                user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                user32.PostMessageW.restype = wintypes.BOOL
+                user32.PostQuitMessage.argtypes = [ctypes.c_int]
+                user32.PostQuitMessage.restype = None
+                user32.GetMessageW.argtypes = [
+                    ctypes.POINTER(wintypes.MSG),
+                    wintypes.HWND,
+                    wintypes.UINT,
+                    wintypes.UINT,
+                ]
+                user32.GetMessageW.restype = wintypes.BOOL
+                user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+                user32.TranslateMessage.restype = wintypes.BOOL
+                user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+                user32.DispatchMessageW.restype = LRESULT
                 shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
                 shell32.Shell_NotifyIconW.restype = wintypes.BOOL
 
@@ -289,7 +330,10 @@ class SystemTrayIcon:
         self._stop.set()
         if os.name == "nt" and self._hwnd:
             try:
-                ctypes.windll.user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
+                user32 = ctypes.windll.user32
+                user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                user32.PostMessageW.restype = wintypes.BOOL
+                user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
             except Exception:
                 pass
             self._hwnd = 0
@@ -333,6 +377,3 @@ def get_work_area(
     w = win.winfo_screenwidth()
     h = win.winfo_screenheight()
     return 0, 0, w, max(200, h - 48)
-
-
-# ---------------------------------------------------------------------------

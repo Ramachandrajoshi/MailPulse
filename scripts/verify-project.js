@@ -112,21 +112,34 @@ function checkSyntax() {
   }
 }
 
+function resolvePythonCommand() {
+  for (const cmd of ['python', 'python3']) {
+    try {
+      const out = execFileSync(cmd, ['--version'], { stdio: 'pipe', encoding: 'utf8' });
+      if (String(out || '').toLowerCase().includes('python')) {
+        return cmd;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
 function checkPythonSyntax() {
   const pyFiles = ['desktop', 'scripts', 'tests']
     .flatMap((d) => collectFilesByExt(path.join(ROOT, d), '.py'));
   if (pyFiles.length === 0) return;
 
-  try {
-    execFileSync('python', ['--version'], { stdio: 'pipe' });
-  } catch {
-    console.warn('[WARN] Python not found on PATH; skipping Python syntax check.');
+  const pythonCmd = resolvePythonCommand();
+  if (!pythonCmd) {
+    console.warn('[WARN] Python not found on PATH (tried python, python3); skipping Python syntax check.');
     return;
   }
 
   for (const file of pyFiles) {
     try {
-      execFileSync('python', ['-m', 'py_compile', file], { stdio: 'pipe' });
+      execFileSync(pythonCmd, ['-m', 'py_compile', file], { stdio: 'pipe' });
       pass(`Python OK: ${path.relative(ROOT, file)}`);
     } catch (err) {
       fail(`Python syntax error in ${path.relative(ROOT, file)}:\n${err.stderr?.toString() || err.message}`);

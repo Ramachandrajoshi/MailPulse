@@ -738,6 +738,60 @@ class WidgetStabilityAndMonitorTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_toast_rendering_reposition_open_goals_and_snooze_click(self) -> None:
+        def find_labels_by_text(parent: tk.Misc, target: str) -> list[tk.Label]:
+            found: list[tk.Label] = []
+            for child in parent.winfo_children():
+                if isinstance(child, tk.Label) and child.cget("text") == target:
+                    found.append(child)
+                found.extend(find_labels_by_text(child, target))
+            return found
+
+        root, app = self._make_app()
+        try:
+            st = _sample_state(version=1, needs_reply=1)
+            app._handle_poll_result({"ok": True, "status": "connected", "data": st})
+
+            # Email toast renders and repositions without signature mismatch on _get_work_area
+            app._show_toast(st["emails"][0])
+            self.assertIsNotNone(app.toast_win)
+            self.assertTrue(app.toast_win.winfo_exists())
+            app._reposition_toast()
+            geom = app.toast_win.geometry()
+            self.assertRegex(geom, r"^\d+x\d+\+-?\d+\+-?\d+$")
+            app._hide_toast()
+            self.assertIsNone(app.toast_win)
+
+            # Goal toast "Open Goals" button switches tab to goals and expands drawer
+            app._show_goal_toast({
+                "kind": "checkin",
+                "title": "Daily Goals",
+                "scorecard": {"goalsDone": 0, "goalsTotal": 1, "repliedToday": 0, "pendingReplies": 1},
+            })
+            self.assertIsNotNone(app.toast_win)
+            open_goals_btns = find_labels_by_text(app.toast_win, "Open Goals")
+            self.assertEqual(len(open_goals_btns), 1)
+            open_goals_btns[0].invoke()
+            root.update()
+            self.assertEqual(app.active_tab, "goals")
+            self.assertTrue(app.expanded)
+
+            # Email card "Snooze" button toggles inline snooze presets using app (not stray self)
+            app.active_tab = "needsReply"
+            app._render_main()
+            root.update()
+            card_outer = app._email_card_refs["p1::c1"]["outer"]
+            snooze_btns = find_labels_by_text(card_outer, "Snooze")
+            self.assertEqual(len(snooze_btns), 1)
+            snooze_btns[0].invoke()
+            root.update()
+            self.assertEqual(app.open_snooze_id, "p1::c1")
+            updated_outer = app._email_card_refs["p1::c1"]["outer"]
+            self.assertEqual(len(find_labels_by_text(updated_outer, "15m")), 1)
+            self.assertEqual(len(find_labels_by_text(updated_outer, "Tomorrow 9am")), 1)
+        finally:
+            app.quit_app()
+
 
 if __name__ == "__main__":
     unittest.main()

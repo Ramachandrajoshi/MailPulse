@@ -189,7 +189,7 @@ def build_email_card(
             _make_button(
                 btns,
                 "Snooze",
-                lambda i=eid: (setattr(self, "open_snooze_id", None if app.open_snooze_id == i else i), app._render_main()),
+                lambda i=eid: (setattr(app, "open_snooze_id", None if app.open_snooze_id == i else i), app._render_main()),
             ).pack(side="left", padx=(0, 4))
 
         _make_button(btns, "Done ✓", lambda i=eid: app._perform_action(i, "done"), bg=BG_DONE, hover_bg=BG_DONE_HOVER).pack(side="left", padx=(0, 3))

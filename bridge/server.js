@@ -527,6 +527,7 @@ function createBridgeServer(options = {}) {
 
       // Unified shutdown endpoint (used by desktop widget Quit MailPulse)
       if (req.method === 'POST' && pathname === '/api/shutdown') {
+        res.setHeader('Connection', 'close');
         sendJson(res, 200, { ok: true, shuttingDown: true });
         setImmediate(() => {
           close().then(() => {
@@ -852,6 +853,9 @@ function createBridgeServer(options = {}) {
     store.flush();
     return new Promise((resolve) => {
       server.close(() => resolve());
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
     });
   }
 

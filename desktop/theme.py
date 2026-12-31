@@ -69,6 +69,8 @@ def make_button(
     )
     btn._btn_bg = bg  # type: ignore[attr-defined]
     btn._btn_hover_bg = hover_bg  # type: ignore[attr-defined]
+    btn._btn_command = command  # type: ignore[attr-defined]
+    btn.invoke = command  # type: ignore[attr-defined]
     btn.bind("<Enter>", lambda _e, b=btn: b.configure(bg=b._btn_hover_bg))  # type: ignore[attr-defined]
     btn.bind("<Leave>", lambda _e, b=btn: b.configure(bg=b._btn_bg))  # type: ignore[attr-defined]
     btn.bind("<Button-1>", lambda _e: command())

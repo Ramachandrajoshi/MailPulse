@@ -59,7 +59,7 @@ def show_goal_toast(app: Any, reminder: dict[str, Any]) -> None:
     _make_button(
         btn_row,
         "Open Goals",
-        lambda: (setattr(self, "active_tab", "goals"), app._toggle_expand(True)),
+        lambda: (setattr(app, "active_tab", "goals"), app._toggle_expand(True)),
         bg=BG_PRIMARY,
         hover_bg=BG_PRIMARY_HOVER,
     ).pack(side="left")
@@ -227,7 +227,7 @@ def reposition_toast(app: Any) -> None:
         rw = app.root.winfo_width()
         rh = app.root.winfo_height()
     left, top, right, bottom = app._get_work_area(
-        app.root, point=(rx + rw // 2, ry + rh // 2)
+        point=(rx + rw // 2, ry + rh // 2)
     )
     x = max(left + 4, min(right - tw - 4, rx + rw - tw))
     y = ry - th - 10
@@ -251,7 +251,3 @@ def hide_toast(app: Any) -> None:
             pass
     app.toast_win = None
     app.toast_email = None
-
-    # ------------------------------------------------------------------
-    # Main rendering (persistent pill & drawer with in-place updates)
-    # ------------------------------------------------------------------
